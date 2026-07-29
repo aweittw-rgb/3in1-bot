@@ -19,6 +19,7 @@ from typing import Final
 from urllib.parse import urlparse
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
