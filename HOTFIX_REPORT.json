@@ -1,0 +1,9 @@
+{
+  "fix": "Removed duplicate awaiting of aiosqlite connections",
+  "replacement_count": 41,
+  "changed_files": [
+    "bot.py"
+  ],
+  "compile_ok": true,
+  "errors": []
+}

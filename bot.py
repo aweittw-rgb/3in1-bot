@@ -130,7 +130,7 @@ class Database:
         return db
 
     async def initialize(self) -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             await db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS agents (
@@ -309,7 +309,7 @@ class Database:
             await db.commit()
 
     async def sync_catalog(self, agents: list[dict[str, Any]], maps: list[dict[str, Any]]) -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             for order, agent in enumerate(sorted(agents, key=lambda x: x["displayName"])):
                 role = (agent.get("role") or {}).get("displayName")
                 await db.execute(
@@ -371,7 +371,7 @@ class Database:
     async def names(self, table: str) -> list[str]:
         if table not in {"agents", "maps"}:
             raise ValueError("invalid table")
-        async with await self.connect() as db:
+        async with self.connect() as db:
             rows = await (
                 await db.execute(
                     f"SELECT name FROM {table} WHERE is_playable=1 ORDER BY sort_order, name"
@@ -380,7 +380,7 @@ class Database:
         return [row["name"] for row in rows]
 
     async def abilities_for_agent(self, agent_name: str) -> list[str]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             rows = await (
                 await db.execute(
                     "SELECT DISTINCT name FROM abilities WHERE agent_name=? ORDER BY id",
@@ -409,7 +409,7 @@ class Database:
             f"SELECT DISTINCT {column} AS value FROM lineups "
             f"WHERE {' AND '.join(clauses)} ORDER BY value"
         )
-        async with await self.connect() as db:
+        async with self.connect() as db:
             rows = await (await db.execute(query, params)).fetchall()
         return [row["value"] for row in rows]
 
@@ -425,7 +425,7 @@ class Database:
             clauses.append("(side=? OR side='both')")
             params.append(state.side)
 
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (
                 await db.execute(
                     f"""
@@ -439,7 +439,7 @@ class Database:
             ).fetchall()
 
     async def smart_search(self, query: str, limit: int = 100) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             rows = await (
                 await db.execute(
                     """
@@ -465,7 +465,7 @@ class Database:
         return [row for _, row in ranked[:limit]]
 
     async def popular(self, limit: int = 100) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute(
                 """
                 SELECT l.*, COUNT(x.user_id) AS like_count
@@ -479,7 +479,7 @@ class Database:
             )).fetchall()
 
     async def favorites(self, user_id: int, limit: int = 100) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute(
                 """
                 SELECT l.*, (SELECT COUNT(*) FROM lineup_likes x WHERE x.lineup_id=l.id) AS like_count
@@ -492,7 +492,7 @@ class Database:
             )).fetchall()
 
     async def toggle_like(self, lineup_id: int, user_id: int) -> tuple[bool, int]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             exists = await (await db.execute(
                 "SELECT 1 FROM lineup_likes WHERE lineup_id=? AND user_id=?",
                 (lineup_id, user_id)
@@ -510,7 +510,7 @@ class Database:
             return added, count
 
     async def toggle_favorite(self, lineup_id: int, user_id: int) -> bool:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             exists = await (await db.execute(
                 "SELECT 1 FROM lineup_favorites WHERE lineup_id=? AND user_id=?",
                 (lineup_id, user_id)
@@ -525,7 +525,7 @@ class Database:
             return added
 
     async def like_count(self, lineup_id: int) -> int:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return int((await (await db.execute(
                 "SELECT COUNT(*) FROM lineup_likes WHERE lineup_id=?", (lineup_id,)
             )).fetchone())[0])
@@ -538,7 +538,7 @@ class Database:
             "submitter_id", "submitter_name", "status",
         ]
         values = [data.get(field) for field in fields]
-        async with await self.connect() as db:
+        async with self.connect() as db:
             cursor = await db.execute(
                 f"""
                 INSERT INTO lineups({','.join(fields)})
@@ -550,13 +550,13 @@ class Database:
             return int(cursor.lastrowid)
 
     async def get_lineup(self, lineup_id: int) -> Optional[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (
                 await db.execute("SELECT * FROM lineups WHERE id=?", (lineup_id,))
             ).fetchone()
 
     async def review(self, lineup_id: int, status: str, reviewer_id: int, note: str = "") -> bool:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             cursor = await db.execute(
                 """
                 UPDATE lineups
@@ -569,13 +569,13 @@ class Database:
             return cursor.rowcount > 0
 
     async def delete_lineup(self, lineup_id: int) -> bool:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             cursor = await db.execute("DELETE FROM lineups WHERE id=?", (lineup_id,))
             await db.commit()
             return cursor.rowcount > 0
 
     async def pending(self, limit: int = 20) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (
                 await db.execute(
                     """
@@ -587,7 +587,7 @@ class Database:
             ).fetchall()
 
     async def stats(self) -> dict[str, int]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             result = {}
             for key, query in {
                 "agents": "SELECT COUNT(*) FROM agents WHERE is_playable=1",
@@ -604,7 +604,7 @@ class Database:
             return result
 
     async def record_search(self, user_id: int, query: str, result_count: int) -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             await db.execute(
                 "INSERT INTO search_history(user_id,query,result_count) VALUES(?,?,?)",
                 (user_id, query[:200], result_count),
@@ -616,7 +616,7 @@ class Database:
             await db.commit()
 
     async def record_view(self, lineup_id: int, user_id: int) -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             await db.execute(
                 "INSERT INTO lineup_views(lineup_id,user_id,viewed_at) VALUES(?,?,CURRENT_TIMESTAMP) "
                 "ON CONFLICT(lineup_id,user_id) DO UPDATE SET viewed_at=CURRENT_TIMESTAMP",
@@ -625,7 +625,7 @@ class Database:
             await db.commit()
 
     async def recent(self, limit: int = 100) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute(
                 """
                 SELECT l.*,
@@ -637,7 +637,7 @@ class Database:
             )).fetchall()
 
     async def my_lineups(self, user_id: int, limit: int = 100) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute(
                 """
                 SELECT l.*,
@@ -649,7 +649,7 @@ class Database:
             )).fetchall()
 
     async def author_profile(self, user_id: int) -> dict[str, int]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             queries = {
                 "approved": "SELECT COUNT(*) FROM lineups WHERE submitter_id=? AND status='approved'",
                 "pending": "SELECT COUNT(*) FROM lineups WHERE submitter_id=? AND status='pending'",
@@ -664,7 +664,7 @@ class Database:
             return result
 
     async def leaderboard(self, limit: int = 10) -> list[aiosqlite.Row]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute(
                 """
                 SELECT l.submitter_id, COALESCE(MAX(l.submitter_name), '管理員') AS submitter_name,
@@ -682,7 +682,7 @@ class Database:
             )).fetchall()
 
     async def export_lineups(self) -> list[dict[str, Any]]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             rows = await (await db.execute(
                 "SELECT * FROM lineups ORDER BY id"
             )).fetchall()
@@ -692,7 +692,7 @@ class Database:
     async def rate_lineup(self, lineup_id: int, user_id: int, rating: int) -> tuple[float, int]:
         if rating < 1 or rating > 5:
             raise ValueError("rating must be between 1 and 5")
-        async with await self.connect() as db:
+        async with self.connect() as db:
             exists = await (await db.execute("SELECT 1 FROM lineups WHERE id=? AND status='approved'", (lineup_id,))).fetchone()
             if not exists:
                 raise ValueError("lineup not found")
@@ -706,7 +706,7 @@ class Database:
             return round(float(row["avg_rating"] or 0), 2), int(row["count"])
 
     async def rating_summary(self, lineup_id: int) -> tuple[float, int]:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             row = await (await db.execute("SELECT AVG(rating) AS avg_rating, COUNT(*) AS count FROM lineup_ratings WHERE lineup_id=?", (lineup_id,))).fetchone()
         return round(float(row["avg_rating"] or 0), 2), int(row["count"])
 
@@ -714,20 +714,20 @@ class Database:
         body = body.strip()
         if not body or len(body) > 500:
             raise ValueError("留言需為 1 到 500 字")
-        async with await self.connect() as db:
+        async with self.connect() as db:
             cursor = await db.execute("INSERT INTO lineup_comments(lineup_id,user_id,user_name,body) VALUES(?,?,?,?)", (lineup_id,user_id,user_name,body))
             await db.commit()
             return int(cursor.lastrowid)
 
     async def comments(self, lineup_id: int, limit: int = 15):
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute("SELECT * FROM lineup_comments WHERE lineup_id=? AND status='visible' ORDER BY id DESC LIMIT ?", (lineup_id,limit))).fetchall()
 
     async def report_lineup(self, lineup_id: int, reporter_id: int, reporter_name: str, reason: str) -> int:
         reason = reason.strip()
         if not reason or len(reason) > 500:
             raise ValueError("檢舉原因需為 1 到 500 字")
-        async with await self.connect() as db:
+        async with self.connect() as db:
             try:
                 cursor = await db.execute("INSERT INTO lineup_reports(lineup_id,reporter_id,reporter_name,reason) VALUES(?,?,?,?)", (lineup_id,reporter_id,reporter_name,reason))
             except aiosqlite.IntegrityError as exc:
@@ -736,13 +736,13 @@ class Database:
             return int(cursor.lastrowid)
 
     async def open_reports(self, limit: int = 25):
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute("SELECT r.*, l.title FROM lineup_reports r JOIN lineups l ON l.id=r.lineup_id WHERE r.status='open' ORDER BY r.id DESC LIMIT ?", (limit,))).fetchall()
 
     async def resolve_report(self, report_id: int, resolver_id: int, status: str, note: str) -> bool:
         if status not in {'resolved','dismissed'}:
             raise ValueError('invalid report status')
-        async with await self.connect() as db:
+        async with self.connect() as db:
             cursor = await db.execute("UPDATE lineup_reports SET status=?, resolver_id=?, resolution_note=?, resolved_at=CURRENT_TIMESTAMP WHERE id=? AND status='open'", (status,resolver_id,note,report_id))
             await db.commit()
             return cursor.rowcount > 0
@@ -750,7 +750,7 @@ class Database:
     async def toggle_follow(self, follower_id: int, author_id: int) -> bool:
         if follower_id == author_id:
             raise ValueError("不能追蹤自己")
-        async with await self.connect() as db:
+        async with self.connect() as db:
             exists = await (await db.execute("SELECT 1 FROM author_follows WHERE follower_id=? AND author_id=?", (follower_id,author_id))).fetchone()
             if exists:
                 await db.execute("DELETE FROM author_follows WHERE follower_id=? AND author_id=?", (follower_id,author_id)); added=False
@@ -759,7 +759,7 @@ class Database:
             await db.commit(); return added
 
     async def following_feed(self, user_id: int, limit: int = 50):
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute("""
                 SELECT l.*, COUNT(DISTINCT lk.user_id) AS like_count
                 FROM lineups l JOIN author_follows f ON f.author_id=l.submitter_id
@@ -769,13 +769,13 @@ class Database:
             """, (user_id,limit))).fetchall()
 
     async def record_history(self, user_id: int, lineup_id: int) -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             await db.execute("""INSERT INTO user_history(user_id,lineup_id) VALUES(?,?)
                 ON CONFLICT(user_id,lineup_id) DO UPDATE SET viewed_at=CURRENT_TIMESTAMP""", (user_id,lineup_id))
             await db.commit()
 
     async def history(self, user_id: int, limit: int = 30):
-        async with await self.connect() as db:
+        async with self.connect() as db:
             return await (await db.execute("""
                 SELECT l.*, COUNT(DISTINCT lk.user_id) AS like_count
                 FROM user_history h JOIN lineups l ON l.id=h.lineup_id
@@ -785,7 +785,7 @@ class Database:
             """, (user_id,limit))).fetchall()
 
     async def recommendation(self, user_id: int, limit: int = 25):
-        async with await self.connect() as db:
+        async with self.connect() as db:
             prefs = await (await db.execute("""
                 SELECT l.map_name, l.agent_name, COUNT(*) AS weight
                 FROM lineup_favorites f JOIN lineups l ON l.id=f.lineup_id
@@ -810,7 +810,7 @@ class Database:
             """, params)).fetchall()
 
     async def add_audit(self, actor_id: int, action: str, target_type: str = '', target_id: str = '', details: str = '') -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             await db.execute("INSERT INTO audit_log(actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?)", (actor_id,action,target_type,target_id,details[:1000]))
             await db.commit()
 
@@ -1299,12 +1299,12 @@ class MainPanel(discord.ui.View):
 
 
     async def integrity_check(self) -> str:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             row = await (await db.execute("PRAGMA integrity_check")).fetchone()
             return str(row[0]) if row else "unknown"
 
     async def optimize(self) -> None:
-        async with await self.connect() as db:
+        async with self.connect() as db:
             await db.execute("PRAGMA optimize")
             await db.execute("ANALYZE")
             await db.commit()
@@ -1320,7 +1320,7 @@ class MainPanel(discord.ui.View):
             "reports_open": "reports WHERE status='open'",
         }
         result: dict[str, int] = {}
-        async with await self.connect() as db:
+        async with self.connect() as db:
             for key, source in tables.items():
                 try:
                     row = await (await db.execute(f"SELECT COUNT(*) FROM {source}")).fetchone()
