@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 import asyncio
 import io
 import json
@@ -37,7 +39,7 @@ AUTO_BACKUP_HOURS = max(1, int(os.getenv("AUTO_BACKUP_HOURS", "24") or 24))
 GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "8080")) or 8080)
 PUBLIC_API_KEY = os.getenv("PUBLIC_API_KEY", "").strip()
-BOT_VERSION = "100.1.0-all-in-one"
+BOT_VERSION = "100.1.1-db-hotfix"
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper().strip()
 MAX_API_RESULTS = max(1, min(200, int(os.getenv("MAX_API_RESULTS", "50") or 50)))
 
@@ -122,12 +124,17 @@ class Database:
         self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
 
-    async def connect(self) -> aiosqlite.Connection:
+    @asynccontextmanager
+    async def connect(self):
         db = await aiosqlite.connect(self.path)
-        db.row_factory = aiosqlite.Row
-        await db.execute("PRAGMA foreign_keys = ON")
-        await db.execute("PRAGMA journal_mode = WAL")
-        return db
+        try:
+            db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA foreign_keys = ON")
+            await db.execute("PRAGMA journal_mode = WAL")
+            await db.execute("PRAGMA busy_timeout = 5000")
+            yield db
+        finally:
+            await db.close()
 
     async def initialize(self) -> None:
         async with self.connect() as db:
