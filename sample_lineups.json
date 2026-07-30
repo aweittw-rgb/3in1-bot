@@ -1,0 +1,32 @@
+[
+  {
+    "map_name": "Ascent",
+    "agent_name": "Sova",
+    "side": "attack",
+    "ability": "Recon Bolt",
+    "title": "A Lobby 掃描 A Site",
+    "start_position": "A Lobby 入口左側牆角",
+    "target_position": "A Site",
+    "aim_description": "示範資料：請替換成你實際測試過的瞄準點。",
+    "steps": "站穩牆角；設定蓄力與彈射；射出後確認落點。",
+    "difficulty": "easy",
+    "image_url": null,
+    "video_url": null,
+    "source_url": null
+  },
+  {
+    "map_name": "Bind",
+    "agent_name": "Viper",
+    "side": "attack",
+    "ability": "Snake Bite",
+    "title": "A Short 阻止拆彈",
+    "start_position": "A Short",
+    "target_position": "A Default",
+    "aim_description": "示範資料：請替換成實戰驗證後的準星位置。",
+    "steps": "貼齊定位點；抬頭瞄準；射出毒蛇之咬。",
+    "difficulty": "medium",
+    "image_url": null,
+    "video_url": null,
+    "source_url": null
+  }
+]

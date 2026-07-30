@@ -1,43 +1,60 @@
-# VALORANT All-in-One Discord Bot
+# VALORANT Lineup Bot V100 World Ultimate
 
-一隻 Discord Bot 整合：
+V5 是可直接部署的 Discord Lineup 平台版，沿用原本 Railway Token、管理員角色 ID、面板頻道 ID、資料庫路徑和語系設定。
 
-- Lineup 上傳與查詢面板
-- 組隊房間、加入／離開與滿員提醒
-- 滿員時自動建立臨時語音頻道，無人時自動刪除
-- VALORANT 錯誤代碼分類與直接查詢
-- SQLite 儲存 Lineup 與常駐面板訊息 ID
-- Docker / Railway 部署
+## 保留功能
+
+- 精準下拉查詢、智慧搜尋、玩家投稿、管理員審核
+- 收藏、按讚、熱門、最新、作者頁、排行榜
+- JSON 匯入匯出、SQLite 備份、自動備份、官方角色與地圖同步
+- 原本 Variables：`DISCORD_BOT_TOKEN`、`ADMIN_ROLE_ID`、`PANEL_CHANNEL_ID`、`DATABASE_PATH`、`VALORANT_LOCALE`
+
+## V5 新功能
+
+- 🎬 Replay：把操作步驟拆成上一步／下一步教學
+- ⭐ 1–5 星評分與平均分數
+- 💬 留言系統
+- 🚩 檢舉與管理員處理流程
+- 👤 追蹤作者與追蹤動態
+- 🕘 最近瀏覽紀錄
+- ✨ 根據收藏產生「為你推薦」
+- 📎 Discord 圖片／影片附件投稿
+- 🧾 管理操作 Audit Log 基礎
+- 🌐 `/health` 與唯讀 `/api/v1/lineups?q=...` API
+- 舊 SQLite 自動遷移，只新增資料表與欄位
+
+## V5 新指令
+
+`/rate_lineup`、`/comments`、`/follow_author`、`/following_feed`、`/history`、`/for_you`、`/replay`、`/reports`、`/resolve_report`、`/submit_media`
+
+原本 V4 指令全部保留。
 
 ## Railway 部署
 
-1. 將本資料夾內所有檔案放在 GitHub Repository 最外層。
-2. Railway 從 GitHub 建立 Service。
-3. Variables 至少設定 `DISCORD_BOT_TOKEN`。
-4. 建議新增 Railway Volume，Mount Path 設為 `/data`。
-5. 其他頻道 ID 可先設為 `0`，Bot 仍會正常啟動。
-6. 修改 Variables 後選擇 Deploy Latest Commit。
+1. 將 ZIP 解壓後的檔案放在 GitHub Repository 最外層。
+2. Railway 保留原本 Variables，不要更換 Token 或 ID。
+3. Volume Mount Path 設為 `/data`。
+4. 建議 `DATABASE_PATH=/data/lineups.db`。
+5. Deploy Latest Commit。
 
-## Discord OAuth2
+Railway 通常會提供 `PORT`，V5 會自動使用；本機則預設 8080。
 
-Scopes：
+## API
 
-- `bot`
-- `applications.commands`
+- `GET /health`
+- `GET /api/v1/lineups?q=Ascent%20Sova`
 
-主要權限：
+設定 `PUBLIC_API_KEY` 後，Lineup API 必須帶 `X-API-Key`；健康檢查不需要。
 
-- View Channels
-- Send Messages
-- Embed Links
-- Read Message History
-- Manage Channels
+## 重要說明
 
-## Slash Commands
+Discord CDN 附件網址是否永久有效取決於 Discord 的附件政策。重要媒體仍建議使用你能長期控制的儲存空間。V5 不會爬取或搬運第三方網站內容。
 
-- `/組隊面板`
-- `/房間列表`
-- `/valorant錯誤`
-- `/錯誤代碼`
 
-若設定 `GUILD_ID`，指令通常會快速同步至指定伺服器。
+## V100 production additions
+
+- `/system_check` checks SQLite integrity and core statistics.
+- `/optimize_db` creates a safe backup before optimizing indexes and query planning.
+- `/api/v1/stats` exposes read-only health statistics.
+- Backups now use SQLite's online backup mechanism instead of copying a live database file.
+- Existing Railway Token and ID variables remain unchanged.

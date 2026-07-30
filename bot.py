@@ -1,1420 +1,1920 @@
-# -*- coding: utf-8 -*-
-"""
-VALORANT Lineup Discord Bot
-- 完全以常駐訊息、按鈕、下拉選單與 Modal 操作
-- SQLite 儲存資料
-- discord.py 2.x
-"""
-
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
 import os
-import random
+import re
+import shutil
 import sqlite3
+import unicodedata
+import zipfile
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
-from urllib.parse import urlparse
+from typing import Any, Optional
 
+import aiohttp
+from aiohttp import web
+import aiosqlite
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 load_dotenv()
 
-
-# ============================================================
-# 基本設定
-# ============================================================
-
-BOT_TOKEN: Final[str] = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-UPLOAD_CHANNEL_ID: Final[int] = int(os.getenv("UPLOAD_CHANNEL_ID", "0"))
-WATCH_CHANNEL_ID: Final[int] = int(os.getenv("WATCH_CHANNEL_ID", "0"))
-DATABASE_PATH: Final[Path] = Path(os.getenv("DATABASE_PATH", "/data/valorant_bot.db"))
-
-# 可選：限制只有指定身分組能上傳。未設定或設為 0 時，所有人皆可上傳。
-UPLOAD_ROLE_ID: Final[int] = int(os.getenv("UPLOAD_ROLE_ID", "0"))
-TEAM_PANEL_CHANNEL_ID: Final[int] = int(os.getenv("TEAM_PANEL_CHANNEL_ID", "0"))
-ERROR_PANEL_CHANNEL_ID: Final[int] = int(os.getenv("ERROR_PANEL_CHANNEL_ID", "0"))
-GUILD_ID: Final[int] = int(os.getenv("GUILD_ID", "0"))
-
-EMBED_COLOR: Final[int] = 0xFF4655
-RESULTS_PER_PAGE: Final[int] = 8
+TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+ADMIN_ROLE_ID = int(os.getenv("ADMIN_ROLE_ID", "0") or 0)
+PANEL_CHANNEL_ID = int(os.getenv("PANEL_CHANNEL_ID", "0") or 0)
+DATABASE_PATH = os.getenv("DATABASE_PATH", "data/lineups.db")
+VALORANT_LOCALE = os.getenv("VALORANT_LOCALE", "zh-TW")
+BACKUP_PATH = os.getenv("BACKUP_PATH", "/data/backups")
+AUTO_BACKUP_HOURS = max(1, int(os.getenv("AUTO_BACKUP_HOURS", "24") or 24))
+GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
+WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "8080")) or 8080)
+PUBLIC_API_KEY = os.getenv("PUBLIC_API_KEY", "").strip()
+BOT_VERSION = "100.0.0-world-ultimate"
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper().strip()
+MAX_API_RESULTS = max(1, min(200, int(os.getenv("MAX_API_RESULTS", "50") or 50)))
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-logger = logging.getLogger("valorant-lineup-bot")
+log = logging.getLogger("valorant-lineup-bot")
 
-
-# ============================================================
-# 官方中英文對照清單
-#
-# 注意：Discord 的 String Select 單一選單最多只能放 25 個 options，
-# 但目前特務共 26 位，因此必須先選定位，再選特務。
-# 這仍然是純下拉選單操作，不需要輸入任何指令。
-# ============================================================
-
-AGENTS_BY_ROLE: Final[dict[str, tuple[str, ...]]] = {
-    "決鬥者 (Duelist)": (
-        "婕提 (Jett)",
-        "蕾娜 (Reyna)",
-        "芮茲 (Raze)",
-        "菲尼克斯 (Phoenix)",
-        "夜戮 (Yoru)",
-        "妮虹 (Neon)",
-        "離索 (Iso)",
-    ),
-    "先鋒 (Initiator)": (
-        "蘇法 (Sova)",
-        "叛奇 (Breach)",
-        "絲凱 (Skye)",
-        "KAY/O (KAY/O)",
-        "菲德 (Fade)",
-        "蓋克 (Gekko)",
-        "戴侯 (Tejo)",
-    ),
-    "控場者 (Controller)": (
-        "布史東 (Brimstone)",
-        "薇蝮 (Viper)",
-        "歐門 (Omen)",
-        "亞星卓 (Astra)",
-        "哈泊 (Harbor)",
-        "珂樂芙 (Clove)",
-    ),
-    "守衛 (Sentinel)": (
-        "聖祈 (Sage)",
-        "瑟符 (Cypher)",
-        "愷宙 (Killjoy)",
-        "錢博爾 (Chamber)",
-        "蒂羅 (Deadlock)",
-        "薇絲 (Vyse)",
-    ),
+SIDE_LABELS = {
+    "attack": "進攻方",
+    "defense": "防守方",
+    "both": "攻守皆可",
+}
+DIFFICULTY_LABELS = {
+    "easy": "簡單",
+    "medium": "中等",
+    "hard": "困難",
 }
 
-MAPS: Final[tuple[str, ...]] = (
-    "頂峰亭閣 (District)",
-    "晶蝕之地 (Glitch)",
-    "深窟幽境 (Abyss)",
-    "日落之城 (Sunset)",
-    "蓮華古城 (Lotus)",
-    "深海遺珠 (Pearl)",
-    "天漠之峽 (Fracture)",
-    "熱帶樂園 (Breeze)",
-    "極地寒港 (Icebox)",
-    "義境空島 (Ascent)",
-    "雙塔迷城 (Split)",
-    "遺落境地 (Haven)",
-    "劫境之地 (Bind)",
-)
+SEARCH_ALIASES = {
+    "亞森特": "ascent", "升天": "ascent", "綁定": "bind",
+    "霓虹町": "split", "裂變峽谷": "fracture", "森寒冬港": "icebox",
+    "遺落境地": "haven", "蓮華古城": "lotus", "日落之城": "sunset",
+    "珍珠之地": "pearl", "深海遺珠": "pearl", "微風島嶼": "breeze",
+    "幽邃地窟": "abyss", "索瓦": "sova", "蘇法": "sova",
+    "探測箭": "recon bolt", "偵查箭": "recon bolt", "a箭": "a recon bolt",
+    "雷擊箭": "shock bolt", "震撼箭": "shock bolt", "煙霧": "smoke",
+    "蛇咬": "snake bite", "燃燒彈": "molly", "進攻": "attack",
+    "攻方": "attack", "防守": "defense", "守方": "defense",
+    "通用": "both", "中路": "mid", "小門": "short", "大門": "long",
+}
 
-ALL_AGENTS: Final[tuple[str, ...]] = tuple(
-    agent for agents in AGENTS_BY_ROLE.values() for agent in agents
-)
+def normalize_search(text: Optional[str]) -> str:
+    value = unicodedata.normalize("NFKC", text or "").lower().strip()
+    for source, target in SEARCH_ALIASES.items():
+        value = value.replace(source.lower(), target.lower())
+    value = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", value)
+    return " ".join(value.split())
+
+def fuzzy_score(query: str, target: str) -> float:
+    q = normalize_search(query)
+    t = normalize_search(target)
+    if not q:
+        return 1.0
+    if q in t:
+        return 120.0 + len(q)
+    q_tokens = q.split()
+    t_tokens = set(t.split())
+    total = SequenceMatcher(None, q, t).ratio() * 20
+    for token in q_tokens:
+        if token in t_tokens:
+            total += 30
+        elif any(token in item or item in token for item in t_tokens):
+            total += 16
+        else:
+            total += max((SequenceMatcher(None, token, item).ratio() for item in t_tokens), default=0) * 10
+    return total
 
 
-# ============================================================
-# 資料模型
-# ============================================================
-
-@dataclass(slots=True, frozen=True)
-class Lineup:
-    id: int
-    map_name: str
-    agent_name: str
-    title: str
-    video_url: str
-    uploader_id: int
-    uploader_name: str
-    created_at: str
+@dataclass(slots=True)
+class SearchState:
+    map_name: Optional[str] = None
+    agent_name: Optional[str] = None
+    side: Optional[str] = None
+    ability: Optional[str] = None
 
 
-# ============================================================
-# SQLite 資料庫
-# ============================================================
+def truncate(text: Optional[str], length: int = 100) -> str:
+    value = (text or "未填寫").strip()
+    return value if len(value) <= length else value[: length - 1] + "…"
+
+
+def is_http_url(value: Optional[str]) -> bool:
+    if not value:
+        return True
+    return value.startswith(("https://", "http://"))
+
 
 class Database:
-    """使用 asyncio.to_thread 包裝 sqlite3，避免阻塞 Discord event loop。"""
-
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: str):
         self.path = path
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
 
-    def _connect(self) -> sqlite3.Connection:
-        # SQLite 不會自動建立上層資料夾；Railway Volume 預設掛載在 /data。
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(
-            str(self.path),
-            timeout=15,
-            check_same_thread=False,
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA busy_timeout = 15000")
-        return connection
+    async def connect(self) -> aiosqlite.Connection:
+        db = await aiosqlite.connect(self.path)
+        db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("PRAGMA journal_mode = WAL")
+        return db
 
     async def initialize(self) -> None:
-        await asyncio.to_thread(self._initialize_sync)
-
-    def _initialize_sync(self) -> None:
-        with self._connect() as db:
-            db.executescript(
+        async with await self.connect() as db:
+            await db.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS agents (
+                    uuid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    icon_url TEXT,
+                    role_name TEXT,
+                    is_playable INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS maps (
+                    uuid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    splash_url TEXT,
+                    minimap_url TEXT,
+                    is_playable INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS abilities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_name TEXT NOT NULL,
+                    slot TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    icon_url TEXT,
+                    UNIQUE(agent_name, slot, name)
+                );
+
                 CREATE TABLE IF NOT EXISTS lineups (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     map_name TEXT NOT NULL,
                     agent_name TEXT NOT NULL,
+                    side TEXT NOT NULL CHECK(side IN ('attack','defense','both')),
+                    ability TEXT NOT NULL,
                     title TEXT NOT NULL,
-                    video_url TEXT NOT NULL,
-                    uploader_id INTEGER NOT NULL,
-                    uploader_name TEXT NOT NULL,
+                    start_position TEXT NOT NULL,
+                    target_position TEXT NOT NULL,
+                    aim_description TEXT,
+                    steps TEXT,
+                    difficulty TEXT NOT NULL DEFAULT 'medium'
+                        CHECK(difficulty IN ('easy','medium','hard')),
+                    image_url TEXT,
+                    video_url TEXT,
+                    source_url TEXT,
+                    submitter_id INTEGER,
+                    submitter_name TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending','approved','rejected')),
+                    reviewer_id INTEGER,
+                    review_note TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_lineups_search
+                ON lineups(status, map_name, agent_name, side, ability);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS lineup_likes (
+                    lineup_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(lineup_id, user_id),
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS lineup_favorites (
+                    lineup_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(lineup_id, user_id),
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS lineup_views (
+                    lineup_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    viewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(lineup_id, user_id),
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS search_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    query TEXT NOT NULL,
+                    result_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_lineups_map_agent
-                ON lineups(map_name, agent_name);
+                CREATE INDEX IF NOT EXISTS idx_lineup_views_time
+                ON lineup_views(viewed_at DESC);
 
-                CREATE TABLE IF NOT EXISTS bot_settings (
-                    setting_key TEXT PRIMARY KEY,
-                    setting_value TEXT NOT NULL
+                CREATE INDEX IF NOT EXISTS idx_search_history_user
+                ON search_history(user_id, created_at DESC);
+
+
+                CREATE TABLE IF NOT EXISTS lineup_ratings (
+                    lineup_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(lineup_id, user_id),
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS lineup_comments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lineup_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    user_name TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'visible' CHECK(status IN ('visible','hidden')),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS lineup_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lineup_id INTEGER NOT NULL,
+                    reporter_id INTEGER NOT NULL,
+                    reporter_name TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved','dismissed')),
+                    resolver_id INTEGER,
+                    resolution_note TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    resolved_at TEXT,
+                    UNIQUE(lineup_id, reporter_id, status),
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS author_follows (
+                    follower_id INTEGER NOT NULL,
+                    author_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(follower_id, author_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_history (
+                    user_id INTEGER NOT NULL,
+                    lineup_id INTEGER NOT NULL,
+                    viewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(user_id, lineup_id),
+                    FOREIGN KEY(lineup_id) REFERENCES lineups(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor_id INTEGER,
+                    action TEXT NOT NULL,
+                    target_type TEXT,
+                    target_id TEXT,
+                    details TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ratings_lineup ON lineup_ratings(lineup_id);
+                CREATE INDEX IF NOT EXISTS idx_comments_lineup ON lineup_comments(lineup_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_reports_status ON lineup_reports(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_history_user ON user_history(user_id, viewed_at DESC);
                 """
             )
+            # V5 向下相容欄位：舊資料庫只新增，不刪除既有資料。
+            columns = {row[1] for row in await (await db.execute("PRAGMA table_info(lineups)")).fetchall()}
+            if "visibility" not in columns:
+                await db.execute("ALTER TABLE lineups ADD COLUMN visibility TEXT NOT NULL DEFAULT 'guild'")
+            if "guild_id" not in columns:
+                await db.execute("ALTER TABLE lineups ADD COLUMN guild_id INTEGER NOT NULL DEFAULT 0")
+            await db.commit()
 
-    async def add_lineup(
-        self,
-        *,
-        map_name: str,
-        agent_name: str,
-        title: str,
-        video_url: str,
-        uploader_id: int,
-        uploader_name: str,
-    ) -> int:
-        return await asyncio.to_thread(
-            self._add_lineup_sync,
-            map_name,
-            agent_name,
-            title,
-            video_url,
-            uploader_id,
-            uploader_name,
-        )
-
-    def _add_lineup_sync(
-        self,
-        map_name: str,
-        agent_name: str,
-        title: str,
-        video_url: str,
-        uploader_id: int,
-        uploader_name: str,
-    ) -> int:
-        with self._connect() as db:
-            cursor = db.execute(
-                """
-                INSERT INTO lineups (
-                    map_name, agent_name, title, video_url,
-                    uploader_id, uploader_name
+    async def sync_catalog(self, agents: list[dict[str, Any]], maps: list[dict[str, Any]]) -> None:
+        async with await self.connect() as db:
+            for order, agent in enumerate(sorted(agents, key=lambda x: x["displayName"])):
+                role = (agent.get("role") or {}).get("displayName")
+                await db.execute(
+                    """
+                    INSERT INTO agents(uuid, name, icon_url, role_name, is_playable, sort_order)
+                    VALUES(?,?,?,?,1,?)
+                    ON CONFLICT(uuid) DO UPDATE SET
+                      name=excluded.name,
+                      icon_url=excluded.icon_url,
+                      role_name=excluded.role_name,
+                      is_playable=1,
+                      sort_order=excluded.sort_order
+                    """,
+                    (
+                        agent["uuid"],
+                        agent["displayName"],
+                        agent.get("displayIcon"),
+                        role,
+                        order,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    map_name,
-                    agent_name,
-                    title,
-                    video_url,
-                    uploader_id,
-                    uploader_name,
-                ),
-            )
-            return int(cursor.lastrowid)
+                for ability in agent.get("abilities", []):
+                    name = ability.get("displayName")
+                    slot = ability.get("slot")
+                    if not name or not slot or name.lower() == "null":
+                        continue
+                    await db.execute(
+                        """
+                        INSERT INTO abilities(agent_name, slot, name, icon_url)
+                        VALUES(?,?,?,?)
+                        ON CONFLICT(agent_name, slot, name) DO UPDATE SET
+                          icon_url=excluded.icon_url
+                        """,
+                        (agent["displayName"], slot, name, ability.get("displayIcon")),
+                    )
 
-    async def get_lineups(self, map_name: str, agent_name: str) -> list[Lineup]:
-        return await asyncio.to_thread(
-            self._get_lineups_sync, map_name, agent_name
+            for order, game_map in enumerate(sorted(maps, key=lambda x: x["displayName"])):
+                await db.execute(
+                    """
+                    INSERT INTO maps(uuid, name, splash_url, minimap_url, is_playable, sort_order)
+                    VALUES(?,?,?,?,1,?)
+                    ON CONFLICT(uuid) DO UPDATE SET
+                      name=excluded.name,
+                      splash_url=excluded.splash_url,
+                      minimap_url=excluded.minimap_url,
+                      is_playable=1,
+                      sort_order=excluded.sort_order
+                    """,
+                    (
+                        game_map["uuid"],
+                        game_map["displayName"],
+                        game_map.get("splash"),
+                        game_map.get("displayIcon"),
+                        order,
+                    ),
+                )
+            await db.commit()
+
+    async def names(self, table: str) -> list[str]:
+        if table not in {"agents", "maps"}:
+            raise ValueError("invalid table")
+        async with await self.connect() as db:
+            rows = await (
+                await db.execute(
+                    f"SELECT name FROM {table} WHERE is_playable=1 ORDER BY sort_order, name"
+                )
+            ).fetchall()
+        return [row["name"] for row in rows]
+
+    async def abilities_for_agent(self, agent_name: str) -> list[str]:
+        async with await self.connect() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT DISTINCT name FROM abilities WHERE agent_name=? ORDER BY id",
+                    (agent_name,),
+                )
+            ).fetchall()
+        return [row["name"] for row in rows]
+
+    async def search_values(self, column: str, state: SearchState) -> list[str]:
+        allowed = {"map_name", "agent_name", "ability"}
+        if column not in allowed:
+            raise ValueError("invalid search column")
+
+        clauses = ["status='approved'"]
+        params: list[Any] = []
+        for key in ("map_name", "agent_name", "side", "ability"):
+            value = getattr(state, key)
+            if value and key != column:
+                if key == "side":
+                    clauses.append("(side=? OR side='both')")
+                else:
+                    clauses.append(f"{key}=?")
+                params.append(value)
+
+        query = (
+            f"SELECT DISTINCT {column} AS value FROM lineups "
+            f"WHERE {' AND '.join(clauses)} ORDER BY value"
         )
+        async with await self.connect() as db:
+            rows = await (await db.execute(query, params)).fetchall()
+        return [row["value"] for row in rows]
 
-    def _get_lineups_sync(
-        self, map_name: str, agent_name: str
-    ) -> list[Lineup]:
-        with self._connect() as db:
-            rows = db.execute(
-                """
-                SELECT id, map_name, agent_name, title, video_url,
-                       uploader_id, uploader_name, created_at
-                FROM lineups
-                WHERE map_name = ? AND agent_name = ?
-                ORDER BY id DESC
-                """,
-                (map_name, agent_name),
+    async def search_lineups(self, state: SearchState) -> list[aiosqlite.Row]:
+        clauses = ["status='approved'"]
+        params: list[Any] = []
+        for key in ("map_name", "agent_name", "ability"):
+            value = getattr(state, key)
+            if value:
+                clauses.append(f"{key}=?")
+                params.append(value)
+        if state.side:
+            clauses.append("(side=? OR side='both')")
+            params.append(state.side)
+
+        async with await self.connect() as db:
+            return await (
+                await db.execute(
+                    f"""
+                    SELECT * FROM lineups
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY difficulty, id DESC
+                    LIMIT 100
+                    """,
+                    params,
+                )
             ).fetchall()
 
-        return [Lineup(**dict(row)) for row in rows]
+    async def smart_search(self, query: str, limit: int = 100) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            rows = await (
+                await db.execute(
+                    """
+                    SELECT l.*,
+                           (SELECT COUNT(*) FROM lineup_likes x WHERE x.lineup_id=l.id) AS like_count
+                    FROM lineups l
+                    WHERE l.status='approved'
+                    ORDER BY like_count DESC, l.id DESC
+                    LIMIT 500
+                    """
+                )
+            ).fetchall()
+        ranked = []
+        for row in rows:
+            searchable = " ".join(str(row[key] or "") for key in (
+                "map_name", "agent_name", "side", "ability", "title",
+                "start_position", "target_position", "aim_description", "steps"
+            ))
+            value = fuzzy_score(query, searchable)
+            if value >= 10:
+                ranked.append((value, row))
+        ranked.sort(key=lambda item: (item[0], item[1]["like_count"], item[1]["id"]), reverse=True)
+        return [row for _, row in ranked[:limit]]
 
-    async def get_setting(self, key: str) -> str | None:
-        return await asyncio.to_thread(self._get_setting_sync, key)
-
-    def _get_setting_sync(self, key: str) -> str | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT setting_value FROM bot_settings WHERE setting_key = ?",
-                (key,),
-            ).fetchone()
-        return str(row["setting_value"]) if row else None
-
-    async def set_setting(self, key: str, value: str) -> None:
-        await asyncio.to_thread(self._set_setting_sync, key, value)
-
-    def _set_setting_sync(self, key: str, value: str) -> None:
-        with self._connect() as db:
-            db.execute(
+    async def popular(self, limit: int = 100) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (await db.execute(
                 """
-                INSERT INTO bot_settings(setting_key, setting_value)
-                VALUES (?, ?)
-                ON CONFLICT(setting_key)
-                DO UPDATE SET setting_value = excluded.setting_value
+                SELECT l.*, COUNT(x.user_id) AS like_count
+                FROM lineups l
+                LEFT JOIN lineup_likes x ON x.lineup_id=l.id
+                WHERE l.status='approved'
+                GROUP BY l.id
+                ORDER BY like_count DESC, l.id DESC
+                LIMIT ?
+                """, (limit,)
+            )).fetchall()
+
+    async def favorites(self, user_id: int, limit: int = 100) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (await db.execute(
+                """
+                SELECT l.*, (SELECT COUNT(*) FROM lineup_likes x WHERE x.lineup_id=l.id) AS like_count
+                FROM lineups l
+                JOIN lineup_favorites f ON f.lineup_id=l.id
+                WHERE l.status='approved' AND f.user_id=?
+                ORDER BY f.created_at DESC
+                LIMIT ?
+                """, (user_id, limit)
+            )).fetchall()
+
+    async def toggle_like(self, lineup_id: int, user_id: int) -> tuple[bool, int]:
+        async with await self.connect() as db:
+            exists = await (await db.execute(
+                "SELECT 1 FROM lineup_likes WHERE lineup_id=? AND user_id=?",
+                (lineup_id, user_id)
+            )).fetchone()
+            if exists:
+                await db.execute("DELETE FROM lineup_likes WHERE lineup_id=? AND user_id=?", (lineup_id, user_id))
+                added = False
+            else:
+                await db.execute("INSERT INTO lineup_likes(lineup_id,user_id) VALUES(?,?)", (lineup_id, user_id))
+                added = True
+            count = int((await (await db.execute(
+                "SELECT COUNT(*) FROM lineup_likes WHERE lineup_id=?", (lineup_id,)
+            )).fetchone())[0])
+            await db.commit()
+            return added, count
+
+    async def toggle_favorite(self, lineup_id: int, user_id: int) -> bool:
+        async with await self.connect() as db:
+            exists = await (await db.execute(
+                "SELECT 1 FROM lineup_favorites WHERE lineup_id=? AND user_id=?",
+                (lineup_id, user_id)
+            )).fetchone()
+            if exists:
+                await db.execute("DELETE FROM lineup_favorites WHERE lineup_id=? AND user_id=?", (lineup_id, user_id))
+                added = False
+            else:
+                await db.execute("INSERT INTO lineup_favorites(lineup_id,user_id) VALUES(?,?)", (lineup_id, user_id))
+                added = True
+            await db.commit()
+            return added
+
+    async def like_count(self, lineup_id: int) -> int:
+        async with await self.connect() as db:
+            return int((await (await db.execute(
+                "SELECT COUNT(*) FROM lineup_likes WHERE lineup_id=?", (lineup_id,)
+            )).fetchone())[0])
+
+    async def insert_submission(self, data: dict[str, Any]) -> int:
+        fields = [
+            "map_name", "agent_name", "side", "ability", "title",
+            "start_position", "target_position", "aim_description", "steps",
+            "difficulty", "image_url", "video_url", "source_url",
+            "submitter_id", "submitter_name", "status",
+        ]
+        values = [data.get(field) for field in fields]
+        async with await self.connect() as db:
+            cursor = await db.execute(
+                f"""
+                INSERT INTO lineups({','.join(fields)})
+                VALUES({','.join('?' for _ in fields)})
                 """,
-                (key, value),
+                values,
             )
+            await db.commit()
+            return int(cursor.lastrowid)
+
+    async def get_lineup(self, lineup_id: int) -> Optional[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (
+                await db.execute("SELECT * FROM lineups WHERE id=?", (lineup_id,))
+            ).fetchone()
+
+    async def review(self, lineup_id: int, status: str, reviewer_id: int, note: str = "") -> bool:
+        async with await self.connect() as db:
+            cursor = await db.execute(
+                """
+                UPDATE lineups
+                SET status=?, reviewer_id=?, review_note=?, reviewed_at=CURRENT_TIMESTAMP
+                WHERE id=? AND status='pending'
+                """,
+                (status, reviewer_id, note, lineup_id),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def delete_lineup(self, lineup_id: int) -> bool:
+        async with await self.connect() as db:
+            cursor = await db.execute("DELETE FROM lineups WHERE id=?", (lineup_id,))
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def pending(self, limit: int = 20) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (
+                await db.execute(
+                    """
+                    SELECT * FROM lineups WHERE status='pending'
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (limit,),
+                )
+            ).fetchall()
+
+    async def stats(self) -> dict[str, int]:
+        async with await self.connect() as db:
+            result = {}
+            for key, query in {
+                "agents": "SELECT COUNT(*) FROM agents WHERE is_playable=1",
+                "maps": "SELECT COUNT(*) FROM maps WHERE is_playable=1",
+                "approved": "SELECT COUNT(*) FROM lineups WHERE status='approved'",
+                "pending": "SELECT COUNT(*) FROM lineups WHERE status='pending'",
+                "rejected": "SELECT COUNT(*) FROM lineups WHERE status='rejected'",
+                "likes": "SELECT COUNT(*) FROM lineup_likes",
+                "favorites": "SELECT COUNT(*) FROM lineup_favorites",
+                "views": "SELECT COUNT(*) FROM lineup_views",
+                "searches": "SELECT COUNT(*) FROM search_history",
+            }.items():
+                result[key] = int((await (await db.execute(query)).fetchone())[0])
+            return result
+
+    async def record_search(self, user_id: int, query: str, result_count: int) -> None:
+        async with await self.connect() as db:
+            await db.execute(
+                "INSERT INTO search_history(user_id,query,result_count) VALUES(?,?,?)",
+                (user_id, query[:200], result_count),
+            )
+            await db.execute(
+                "DELETE FROM search_history WHERE id NOT IN "
+                "(SELECT id FROM search_history ORDER BY id DESC LIMIT 5000)"
+            )
+            await db.commit()
+
+    async def record_view(self, lineup_id: int, user_id: int) -> None:
+        async with await self.connect() as db:
+            await db.execute(
+                "INSERT INTO lineup_views(lineup_id,user_id,viewed_at) VALUES(?,?,CURRENT_TIMESTAMP) "
+                "ON CONFLICT(lineup_id,user_id) DO UPDATE SET viewed_at=CURRENT_TIMESTAMP",
+                (lineup_id, user_id),
+            )
+            await db.commit()
+
+    async def recent(self, limit: int = 100) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (await db.execute(
+                """
+                SELECT l.*,
+                       (SELECT COUNT(*) FROM lineup_likes x WHERE x.lineup_id=l.id) AS like_count
+                FROM lineups l
+                WHERE l.status='approved'
+                ORDER BY l.id DESC LIMIT ?
+                """, (limit,)
+            )).fetchall()
+
+    async def my_lineups(self, user_id: int, limit: int = 100) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (await db.execute(
+                """
+                SELECT l.*,
+                       (SELECT COUNT(*) FROM lineup_likes x WHERE x.lineup_id=l.id) AS like_count
+                FROM lineups l
+                WHERE l.submitter_id=?
+                ORDER BY l.id DESC LIMIT ?
+                """, (user_id, limit)
+            )).fetchall()
+
+    async def author_profile(self, user_id: int) -> dict[str, int]:
+        async with await self.connect() as db:
+            queries = {
+                "approved": "SELECT COUNT(*) FROM lineups WHERE submitter_id=? AND status='approved'",
+                "pending": "SELECT COUNT(*) FROM lineups WHERE submitter_id=? AND status='pending'",
+                "rejected": "SELECT COUNT(*) FROM lineups WHERE submitter_id=? AND status='rejected'",
+                "likes": "SELECT COUNT(*) FROM lineup_likes x JOIN lineups l ON l.id=x.lineup_id WHERE l.submitter_id=?",
+                "favorites": "SELECT COUNT(*) FROM lineup_favorites x JOIN lineups l ON l.id=x.lineup_id WHERE l.submitter_id=?",
+                "views": "SELECT COUNT(*) FROM lineup_views x JOIN lineups l ON l.id=x.lineup_id WHERE l.submitter_id=?",
+            }
+            result = {}
+            for key, query in queries.items():
+                result[key] = int((await (await db.execute(query, (user_id,))).fetchone())[0])
+            return result
+
+    async def leaderboard(self, limit: int = 10) -> list[aiosqlite.Row]:
+        async with await self.connect() as db:
+            return await (await db.execute(
+                """
+                SELECT l.submitter_id, COALESCE(MAX(l.submitter_name), '管理員') AS submitter_name,
+                       COUNT(DISTINCT l.id) AS lineup_count,
+                       COUNT(DISTINCT likes.user_id || ':' || likes.lineup_id) AS like_count,
+                       COUNT(DISTINCT fav.user_id || ':' || fav.lineup_id) AS favorite_count
+                FROM lineups l
+                LEFT JOIN lineup_likes likes ON likes.lineup_id=l.id
+                LEFT JOIN lineup_favorites fav ON fav.lineup_id=l.id
+                WHERE l.status='approved' AND l.submitter_id IS NOT NULL
+                GROUP BY l.submitter_id
+                ORDER BY like_count DESC, favorite_count DESC, lineup_count DESC
+                LIMIT ?
+                """, (limit,)
+            )).fetchall()
+
+    async def export_lineups(self) -> list[dict[str, Any]]:
+        async with await self.connect() as db:
+            rows = await (await db.execute(
+                "SELECT * FROM lineups ORDER BY id"
+            )).fetchall()
+        return [dict(row) for row in rows]
 
 
-database = Database(DATABASE_PATH)
+    async def rate_lineup(self, lineup_id: int, user_id: int, rating: int) -> tuple[float, int]:
+        if rating < 1 or rating > 5:
+            raise ValueError("rating must be between 1 and 5")
+        async with await self.connect() as db:
+            exists = await (await db.execute("SELECT 1 FROM lineups WHERE id=? AND status='approved'", (lineup_id,))).fetchone()
+            if not exists:
+                raise ValueError("lineup not found")
+            await db.execute(
+                """INSERT INTO lineup_ratings(lineup_id,user_id,rating) VALUES(?,?,?)
+                ON CONFLICT(lineup_id,user_id) DO UPDATE SET rating=excluded.rating, updated_at=CURRENT_TIMESTAMP""",
+                (lineup_id, user_id, rating),
+            )
+            row = await (await db.execute("SELECT AVG(rating) AS avg_rating, COUNT(*) AS count FROM lineup_ratings WHERE lineup_id=?", (lineup_id,))).fetchone()
+            await db.commit()
+            return round(float(row["avg_rating"] or 0), 2), int(row["count"])
+
+    async def rating_summary(self, lineup_id: int) -> tuple[float, int]:
+        async with await self.connect() as db:
+            row = await (await db.execute("SELECT AVG(rating) AS avg_rating, COUNT(*) AS count FROM lineup_ratings WHERE lineup_id=?", (lineup_id,))).fetchone()
+        return round(float(row["avg_rating"] or 0), 2), int(row["count"])
+
+    async def add_comment(self, lineup_id: int, user_id: int, user_name: str, body: str) -> int:
+        body = body.strip()
+        if not body or len(body) > 500:
+            raise ValueError("留言需為 1 到 500 字")
+        async with await self.connect() as db:
+            cursor = await db.execute("INSERT INTO lineup_comments(lineup_id,user_id,user_name,body) VALUES(?,?,?,?)", (lineup_id,user_id,user_name,body))
+            await db.commit()
+            return int(cursor.lastrowid)
+
+    async def comments(self, lineup_id: int, limit: int = 15):
+        async with await self.connect() as db:
+            return await (await db.execute("SELECT * FROM lineup_comments WHERE lineup_id=? AND status='visible' ORDER BY id DESC LIMIT ?", (lineup_id,limit))).fetchall()
+
+    async def report_lineup(self, lineup_id: int, reporter_id: int, reporter_name: str, reason: str) -> int:
+        reason = reason.strip()
+        if not reason or len(reason) > 500:
+            raise ValueError("檢舉原因需為 1 到 500 字")
+        async with await self.connect() as db:
+            try:
+                cursor = await db.execute("INSERT INTO lineup_reports(lineup_id,reporter_id,reporter_name,reason) VALUES(?,?,?,?)", (lineup_id,reporter_id,reporter_name,reason))
+            except aiosqlite.IntegrityError as exc:
+                raise ValueError("你已經檢舉過這筆 Lineup") from exc
+            await db.commit()
+            return int(cursor.lastrowid)
+
+    async def open_reports(self, limit: int = 25):
+        async with await self.connect() as db:
+            return await (await db.execute("SELECT r.*, l.title FROM lineup_reports r JOIN lineups l ON l.id=r.lineup_id WHERE r.status='open' ORDER BY r.id DESC LIMIT ?", (limit,))).fetchall()
+
+    async def resolve_report(self, report_id: int, resolver_id: int, status: str, note: str) -> bool:
+        if status not in {'resolved','dismissed'}:
+            raise ValueError('invalid report status')
+        async with await self.connect() as db:
+            cursor = await db.execute("UPDATE lineup_reports SET status=?, resolver_id=?, resolution_note=?, resolved_at=CURRENT_TIMESTAMP WHERE id=? AND status='open'", (status,resolver_id,note,report_id))
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def toggle_follow(self, follower_id: int, author_id: int) -> bool:
+        if follower_id == author_id:
+            raise ValueError("不能追蹤自己")
+        async with await self.connect() as db:
+            exists = await (await db.execute("SELECT 1 FROM author_follows WHERE follower_id=? AND author_id=?", (follower_id,author_id))).fetchone()
+            if exists:
+                await db.execute("DELETE FROM author_follows WHERE follower_id=? AND author_id=?", (follower_id,author_id)); added=False
+            else:
+                await db.execute("INSERT INTO author_follows(follower_id,author_id) VALUES(?,?)", (follower_id,author_id)); added=True
+            await db.commit(); return added
+
+    async def following_feed(self, user_id: int, limit: int = 50):
+        async with await self.connect() as db:
+            return await (await db.execute("""
+                SELECT l.*, COUNT(DISTINCT lk.user_id) AS like_count
+                FROM lineups l JOIN author_follows f ON f.author_id=l.submitter_id
+                LEFT JOIN lineup_likes lk ON lk.lineup_id=l.id
+                WHERE f.follower_id=? AND l.status='approved'
+                GROUP BY l.id ORDER BY l.reviewed_at DESC, l.id DESC LIMIT ?
+            """, (user_id,limit))).fetchall()
+
+    async def record_history(self, user_id: int, lineup_id: int) -> None:
+        async with await self.connect() as db:
+            await db.execute("""INSERT INTO user_history(user_id,lineup_id) VALUES(?,?)
+                ON CONFLICT(user_id,lineup_id) DO UPDATE SET viewed_at=CURRENT_TIMESTAMP""", (user_id,lineup_id))
+            await db.commit()
+
+    async def history(self, user_id: int, limit: int = 30):
+        async with await self.connect() as db:
+            return await (await db.execute("""
+                SELECT l.*, COUNT(DISTINCT lk.user_id) AS like_count
+                FROM user_history h JOIN lineups l ON l.id=h.lineup_id
+                LEFT JOIN lineup_likes lk ON lk.lineup_id=l.id
+                WHERE h.user_id=? AND l.status='approved'
+                GROUP BY l.id ORDER BY h.viewed_at DESC LIMIT ?
+            """, (user_id,limit))).fetchall()
+
+    async def recommendation(self, user_id: int, limit: int = 25):
+        async with await self.connect() as db:
+            prefs = await (await db.execute("""
+                SELECT l.map_name, l.agent_name, COUNT(*) AS weight
+                FROM lineup_favorites f JOIN lineups l ON l.id=f.lineup_id
+                WHERE f.user_id=? GROUP BY l.map_name,l.agent_name ORDER BY weight DESC LIMIT 5
+            """, (user_id,))).fetchall()
+            if not prefs:
+                return await (await db.execute("""
+                    SELECT l.*, COUNT(DISTINCT lk.user_id) AS like_count FROM lineups l
+                    LEFT JOIN lineup_likes lk ON lk.lineup_id=l.id WHERE l.status='approved'
+                    GROUP BY l.id ORDER BY like_count DESC,l.id DESC LIMIT ?
+                """, (limit,))).fetchall()
+            clauses=[]; params=[]
+            for pref in prefs:
+                clauses.append('(l.map_name=? AND l.agent_name=?)'); params.extend([pref['map_name'],pref['agent_name']])
+            params.extend([user_id, limit])
+            return await (await db.execute(f"""
+                SELECT l.*, COUNT(DISTINCT lk.user_id) AS like_count FROM lineups l
+                LEFT JOIN lineup_likes lk ON lk.lineup_id=l.id
+                WHERE l.status='approved' AND ({' OR '.join(clauses)})
+                AND l.id NOT IN (SELECT lineup_id FROM lineup_favorites WHERE user_id=?)
+                GROUP BY l.id ORDER BY like_count DESC,l.id DESC LIMIT ?
+            """, params)).fetchall()
+
+    async def add_audit(self, actor_id: int, action: str, target_type: str = '', target_id: str = '', details: str = '') -> None:
+        async with await self.connect() as db:
+            await db.execute("INSERT INTO audit_log(actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?)", (actor_id,action,target_type,target_id,details[:1000]))
+            await db.commit()
 
 
-# ============================================================
-# 共用工具
-# ============================================================
+class ValorantCatalog:
+    BASE = "https://valorant-api.com/v1"
 
-def make_options(items: tuple[str, ...]) -> list[discord.SelectOption]:
-    return [
-        discord.SelectOption(label=item, value=item)
-        for item in items
-    ]
+    def __init__(self, session: aiohttp.ClientSession):
+        self.session = session
+
+    async def _get(self, path: str) -> list[dict[str, Any]]:
+        async with self.session.get(
+            f"{self.BASE}/{path}",
+            params={"language": VALORANT_LOCALE},
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as response:
+            response.raise_for_status()
+            payload = await response.json()
+            return payload["data"]
+
+    async def fetch(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        agents_task = self._get("agents?isPlayableCharacter=true")
+        maps_task = self._get("maps")
+        agents, maps = await asyncio.gather(agents_task, maps_task)
+        maps = [
+            item for item in maps
+            if item.get("displayName")
+            and item.get("coordinates")
+            and item.get("displayIcon")
+        ]
+        return agents, maps
 
 
-def is_valid_video_url(value: str) -> bool:
-    """
-    接受一般 http / https 網址。
-    不只綁定 YouTube，亦可支援 Instagram、Streamable 等平台。
-    """
+def admin_check(interaction: discord.Interaction) -> bool:
+    if interaction.user.guild_permissions.manage_guild:
+        return True
+    if ADMIN_ROLE_ID and isinstance(interaction.user, discord.Member):
+        return any(role.id == ADMIN_ROLE_ID for role in interaction.user.roles)
+    return False
+
+
+def lineup_embed(row: aiosqlite.Row, index: int = 1, total: int = 1) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"🎯 {row['title']}",
+        description=truncate(row["aim_description"], 1000),
+        color=discord.Color.from_rgb(255, 70, 85),
+    )
+    embed.add_field(name="地圖", value=row["map_name"], inline=True)
+    embed.add_field(name="角色", value=row["agent_name"], inline=True)
+    embed.add_field(name="陣營", value=SIDE_LABELS.get(row["side"], row["side"]), inline=True)
+    embed.add_field(name="技能", value=row["ability"], inline=True)
+    embed.add_field(
+        name="難度",
+        value=DIFFICULTY_LABELS.get(row["difficulty"], row["difficulty"]),
+        inline=True,
+    )
+    embed.add_field(name="編號", value=f"#{row['id']}", inline=True)
+    embed.add_field(name="起點", value=truncate(row["start_position"], 200), inline=True)
+    embed.add_field(name="落點", value=truncate(row["target_position"], 200), inline=True)
+    embed.add_field(name="操作步驟", value=truncate(row["steps"], 1000), inline=False)
+
+    links = []
+    if row["video_url"]:
+        links.append(f"[🎬 教學影片]({row['video_url']})")
+    if row["source_url"]:
+        links.append(f"[🔗 原始來源]({row['source_url']})")
+    if links:
+        embed.add_field(name="連結", value="　".join(links), inline=False)
+    if row["image_url"]:
+        embed.set_image(url=row["image_url"])
+    like_count = row["like_count"] if "like_count" in row.keys() else 0
+    embed.add_field(name="❤️ 喜歡", value=str(like_count), inline=True)
+    if "avg_rating" in row.keys():
+        embed.add_field(name="⭐ 評分", value=f"{float(row['avg_rating'] or 0):.1f}/5（{int(row['rating_count'] or 0)} 人）", inline=True)
+    embed.set_footer(text=f"第 {index}/{total} 筆・投稿者：{row['submitter_name'] or '管理員'}")
+    return embed
+
+
+class CommentModal(discord.ui.Modal, title="新增 Lineup 留言"):
+    body = discord.ui.TextInput(label="留言內容", style=discord.TextStyle.paragraph, max_length=500)
+    def __init__(self, bot: "LineupBot", lineup_id: int):
+        super().__init__(); self.bot=bot; self.lineup_id=lineup_id
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        cid = await self.bot.db.add_comment(self.lineup_id, interaction.user.id, str(interaction.user), str(self.body))
+        await interaction.response.send_message(f"✅ 留言已發布（#{cid}）。", ephemeral=True)
+
+class ReportModal(discord.ui.Modal, title="檢舉 Lineup"):
+    reason = discord.ui.TextInput(label="原因", style=discord.TextStyle.paragraph, max_length=500, placeholder="例如：連結失效、內容錯誤、侵權或不當內容")
+    def __init__(self, bot: "LineupBot", lineup_id: int):
+        super().__init__(); self.bot=bot; self.lineup_id=lineup_id
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            rid = await self.bot.db.report_lineup(self.lineup_id, interaction.user.id, str(interaction.user), str(self.reason))
+        except ValueError as exc:
+            await interaction.response.send_message(f"❌ {exc}", ephemeral=True); return
+        await interaction.response.send_message(f"✅ 已送出檢舉（#{rid}），管理員會進行確認。", ephemeral=True)
+
+class ReplayView(discord.ui.View):
+    def __init__(self, row, owner_id: int):
+        super().__init__(timeout=300); self.row=row; self.owner_id=owner_id; self.index=0
+        raw = (row['steps'] or '').strip()
+        self.steps = [x.strip(' -•\t') for x in re.split(r'\n+|(?=\d+[\.、\)])', raw) if x.strip(' -•\t')]
+        if not self.steps:
+            self.steps = [f"站到：{row['start_position']}", f"瞄準：{row['aim_description'] or row['target_position']}", f"施放 {row['ability']}", f"確認落點：{row['target_position']}"]
+        self._sync()
+    def _sync(self):
+        self.previous.disabled=self.index<=0; self.next.disabled=self.index>=len(self.steps)-1
+    def embed(self):
+        e=discord.Embed(title=f"🎬 Replay｜{self.row['title']}", description=f"## Step {self.index+1}\n{self.steps[self.index]}", color=discord.Color.dark_red())
+        e.add_field(name='進度', value=f"{self.index+1}/{len(self.steps)}")
+        if self.row['image_url']: e.set_image(url=self.row['image_url'])
+        return e
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message('請自行開啟 Replay。', ephemeral=True); return False
+        return True
+    @discord.ui.button(label='上一步',emoji='⬅️',style=discord.ButtonStyle.secondary)
+    async def previous(self, interaction, _): self.index=max(0,self.index-1); self._sync(); await interaction.response.edit_message(embed=self.embed(),view=self)
+    @discord.ui.button(label='下一步',emoji='➡️',style=discord.ButtonStyle.primary)
+    async def next(self, interaction, _): self.index=min(len(self.steps)-1,self.index+1); self._sync(); await interaction.response.edit_message(embed=self.embed(),view=self)
+
+
+class SearchResultView(discord.ui.View):
+    def __init__(self, bot: "LineupBot", rows: list[aiosqlite.Row], owner_id: int):
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.rows = rows
+        self.owner_id = owner_id
+        self.index = 0
+        self._refresh()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("請自行開啟一組搜尋結果。", ephemeral=True)
+            return False
+        return True
+
+    def _refresh(self) -> None:
+        self.previous.disabled = self.index <= 0
+        self.next.disabled = self.index >= len(self.rows) - 1
+
+    async def redraw(self, interaction: discord.Interaction, content: Optional[str] = None) -> None:
+        self._refresh()
+        await self.bot.db.record_history(interaction.user.id, self.rows[self.index]["id"])
+        await interaction.response.edit_message(
+            content=content,
+            embed=lineup_embed(self.rows[self.index], self.index + 1, len(self.rows)),
+            view=self,
+        )
+
+    @discord.ui.button(label="上一個", emoji="⬅️", style=discord.ButtonStyle.secondary)
+    async def previous(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.index = max(0, self.index - 1)
+        await self.redraw(interaction)
+
+    @discord.ui.button(label="下一個", emoji="➡️", style=discord.ButtonStyle.primary)
+    async def next(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.index = min(len(self.rows) - 1, self.index + 1)
+        await self.redraw(interaction)
+
+    @discord.ui.button(label="喜歡", emoji="❤️", style=discord.ButtonStyle.danger)
+    async def like(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        row = self.rows[self.index]
+        added, count = await self.bot.db.toggle_like(row["id"], interaction.user.id)
+        refreshed = dict(row)
+        refreshed["like_count"] = count
+        self.rows[self.index] = refreshed
+        await self.redraw(interaction, "已按讚。" if added else "已取消按讚。")
+
+    @discord.ui.button(label="收藏", emoji="⭐", style=discord.ButtonStyle.success)
+    async def favorite(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        row = self.rows[self.index]
+        added = await self.bot.db.toggle_favorite(row["id"], interaction.user.id)
+        await interaction.response.send_message("已加入收藏。" if added else "已取消收藏。", ephemeral=True)
+
+
+    @discord.ui.button(label="Replay", emoji="🎬", style=discord.ButtonStyle.secondary, row=1)
+    async def replay(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        row=self.rows[self.index]; view=ReplayView(row, interaction.user.id)
+        await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
+
+    @discord.ui.button(label="留言", emoji="💬", style=discord.ButtonStyle.secondary, row=1)
+    async def comment(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(CommentModal(self.bot, self.rows[self.index]['id']))
+
+    @discord.ui.button(label="檢舉", emoji="🚩", style=discord.ButtonStyle.secondary, row=1)
+    async def report(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ReportModal(self.bot, self.rows[self.index]['id']))
+
+
+class ChoiceSelect(discord.ui.Select):
+    def __init__(self, parent_view: "SearchWizardView", field: str, values: list[str]):
+        self.parent_view = parent_view
+        self.field = field
+        labels = {
+            "map_name": "選擇地圖",
+            "agent_name": "選擇角色",
+            "side": "選擇攻守方",
+            "ability": "選擇技能",
+        }
+        options = [
+            discord.SelectOption(label=truncate(v, 100), value=v)
+            for v in values[:25]
+        ]
+        super().__init__(
+            placeholder=labels[field],
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id=f"lineup_search_{field}",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        setattr(self.parent_view.state, self.field, self.values[0])
+        await self.parent_view.advance(interaction)
+
+
+class SearchWizardView(discord.ui.View):
+    def __init__(self, bot: "LineupBot", state: Optional[SearchState] = None):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.state = state or SearchState()
+
+    async def prepare(self) -> "SearchWizardView":
+        self.clear_items()
+        if not self.state.map_name:
+            values = await self.bot.db.search_values("map_name", self.state)
+            if not values:
+                values = await self.bot.db.names("maps")
+            self.add_item(ChoiceSelect(self, "map_name", values))
+        elif not self.state.agent_name:
+            values = await self.bot.db.search_values("agent_name", self.state)
+            if not values:
+                values = await self.bot.db.names("agents")
+            self.add_item(ChoiceSelect(self, "agent_name", values))
+        elif not self.state.side:
+            self.add_item(ChoiceSelect(self, "side", ["attack", "defense"]))
+        elif not self.state.ability:
+            values = await self.bot.db.search_values("ability", self.state)
+            if not values:
+                values = await self.bot.db.abilities_for_agent(self.state.agent_name)
+            if not values:
+                values = ["其他技能"]
+            self.add_item(ChoiceSelect(self, "ability", values))
+        return self
+
+    def progress_embed(self) -> discord.Embed:
+        embed = discord.Embed(
+            title="🔎 Lineup 智慧查詢",
+            description="依序選擇條件，我會只顯示符合的結果。",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="地圖", value=self.state.map_name or "尚未選擇", inline=True)
+        embed.add_field(name="角色", value=self.state.agent_name or "尚未選擇", inline=True)
+        embed.add_field(
+            name="陣營",
+            value=SIDE_LABELS.get(self.state.side or "", "尚未選擇"),
+            inline=True,
+        )
+        embed.add_field(name="技能", value=self.state.ability or "尚未選擇", inline=True)
+        return embed
+
+    async def advance(self, interaction: discord.Interaction) -> None:
+        if all(
+            (self.state.map_name, self.state.agent_name, self.state.side, self.state.ability)
+        ):
+            rows = await self.bot.db.search_lineups(self.state)
+            if not rows:
+                await interaction.response.edit_message(
+                    embed=discord.Embed(
+                        title="暫時找不到 Lineup",
+                        description=(
+                            "這個組合目前沒有已審核資料。\n"
+                            "你可以返回主面板投稿第一筆，成為開圖先鋒。"
+                        ),
+                        color=discord.Color.orange(),
+                    ),
+                    view=None,
+                )
+                return
+            view = SearchResultView(self.bot, rows, interaction.user.id)
+            await interaction.response.edit_message(
+                embed=lineup_embed(rows[0], 1, len(rows)),
+                view=view,
+            )
+            return
+
+        await self.prepare()
+        await interaction.response.edit_message(embed=self.progress_embed(), view=self)
+
+
+class SubmissionModal(discord.ui.Modal, title="投稿 VALORANT Lineup"):
+    basic = discord.ui.TextInput(
+        label="地圖｜角色｜攻守｜技能",
+        placeholder="例：Ascent｜Sova｜attack｜Recon Bolt",
+        max_length=200,
+    )
+    positions = discord.ui.TextInput(
+        label="標題｜起點｜落點｜難度",
+        placeholder="例：A 點掃描｜A Lobby｜A Site｜easy",
+        max_length=250,
+    )
+    aim = discord.ui.TextInput(
+        label="瞄準方式",
+        style=discord.TextStyle.paragraph,
+        placeholder="描述準星要對準的位置",
+        max_length=1000,
+    )
+    steps = discord.ui.TextInput(
+        label="操作步驟",
+        style=discord.TextStyle.paragraph,
+        placeholder="例：貼牆角；兩格蓄力；不彈射",
+        max_length=1500,
+    )
+    urls = discord.ui.TextInput(
+        label="圖片｜影片｜來源網址（可留空）",
+        style=discord.TextStyle.paragraph,
+        placeholder="每行一個網址：圖片、影片、來源",
+        required=False,
+        max_length=1500,
+    )
+
+    def __init__(self, bot: "LineupBot"):
+        super().__init__()
+        self.bot = bot
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            basic = [x.strip() for x in str(self.basic).replace("丨", "｜").split("｜")]
+            positions = [x.strip() for x in str(self.positions).replace("丨", "｜").split("｜")]
+            if len(basic) != 4 or len(positions) != 4:
+                raise ValueError("欄位格式不正確")
+
+            map_name, agent_name, side, ability = basic
+            title, start_position, target_position, difficulty = positions
+            side = side.lower()
+            difficulty = difficulty.lower()
+            if side not in SIDE_LABELS:
+                raise ValueError("攻守只能填 attack、defense 或 both")
+            if difficulty not in DIFFICULTY_LABELS:
+                raise ValueError("難度只能填 easy、medium 或 hard")
+
+            url_lines = [x.strip() for x in str(self.urls).splitlines() if x.strip()]
+            while len(url_lines) < 3:
+                url_lines.append(None)
+            image_url, video_url, source_url = url_lines[:3]
+            if not all(is_http_url(x) for x in (image_url, video_url, source_url)):
+                raise ValueError("網址必須以 http:// 或 https:// 開頭")
+
+            lineup_id = await self.bot.db.insert_submission(
+                {
+                    "map_name": map_name,
+                    "agent_name": agent_name,
+                    "side": side,
+                    "ability": ability,
+                    "title": title,
+                    "start_position": start_position,
+                    "target_position": target_position,
+                    "aim_description": str(self.aim).strip(),
+                    "steps": str(self.steps).strip(),
+                    "difficulty": difficulty,
+                    "image_url": image_url,
+                    "video_url": video_url,
+                    "source_url": source_url,
+                    "submitter_id": interaction.user.id,
+                    "submitter_name": str(interaction.user),
+                    "status": "pending",
+                }
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(f"❌ 投稿失敗：{exc}", ephemeral=True)
+            return
+
+        await interaction.response.send_message(
+            f"✅ 投稿成功！編號為 **#{lineup_id}**，管理員審核後就會出現在查詢結果。",
+            ephemeral=True,
+        )
+
+
+class SmartSearchModal(discord.ui.Modal, title="智慧搜尋 Lineup"):
+    query = discord.ui.TextInput(
+        label="搜尋關鍵字",
+        placeholder="例如：Ascent Sova A箭、Bind Viper 防守",
+        max_length=150,
+    )
+
+    def __init__(self, bot: "LineupBot"):
+        super().__init__()
+        self.bot = bot
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        rows = await self.bot.db.smart_search(str(self.query))
+        if not rows:
+            await interaction.followup.send("找不到符合的 Lineup，請縮短關鍵字或改用精準篩選。", ephemeral=True)
+            return
+        view = SearchResultView(self.bot, rows, interaction.user.id)
+        await interaction.followup.send(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
+
+
+class MainPanel(discord.ui.View):
+    def __init__(self, bot: "LineupBot"):
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(
+        label="智慧搜尋",
+        emoji="✨",
+        style=discord.ButtonStyle.danger,
+        custom_id="valorant_lineup:smart_search",
+    )
+    async def smart_search(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(SmartSearchModal(self.bot))
+
+    @discord.ui.button(
+        label="我的收藏",
+        emoji="⭐",
+        style=discord.ButtonStyle.secondary,
+        custom_id="valorant_lineup:favorites",
+    )
+    async def favorites(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        rows = await self.bot.db.favorites(interaction.user.id)
+        if not rows:
+            await interaction.response.send_message("你目前沒有收藏。", ephemeral=True)
+            return
+        view = SearchResultView(self.bot, rows, interaction.user.id)
+        await interaction.response.send_message(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
+
+    @discord.ui.button(
+        label="熱門 Lineup",
+        emoji="🔥",
+        style=discord.ButtonStyle.secondary,
+        custom_id="valorant_lineup:popular",
+    )
+    async def popular(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        rows = await self.bot.db.popular()
+        if not rows:
+            await interaction.response.send_message("目前沒有已發布的 Lineup。", ephemeral=True)
+            return
+        view = SearchResultView(self.bot, rows, interaction.user.id)
+        await interaction.response.send_message(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
+
+    @discord.ui.button(
+        label="查詢 Lineup",
+        emoji="🔎",
+        style=discord.ButtonStyle.primary,
+        custom_id="valorant_lineup:search",
+    )
+    async def search(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        view = await SearchWizardView(self.bot).prepare()
+        await interaction.response.send_message(
+            embed=view.progress_embed(),
+            view=view,
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="投稿 Lineup",
+        emoji="📤",
+        style=discord.ButtonStyle.success,
+        custom_id="valorant_lineup:submit",
+    )
+    async def submit(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(SubmissionModal(self.bot))
+
+    @discord.ui.button(
+        label="使用說明",
+        emoji="📖",
+        style=discord.ButtonStyle.secondary,
+        custom_id="valorant_lineup:help",
+    )
+    async def help_button(
+        self, interaction: discord.Interaction, _: discord.ui.Button
+    ) -> None:
+        embed = discord.Embed(
+            title="📖 Lineup Bot 使用說明",
+            description=(
+                "1. 點擊「查詢 Lineup」\n"
+                "2. 選擇地圖、角色、攻守方與技能\n"
+                "3. 使用上一個／下一個切換教學\n\n"
+                "查不到時可以投稿；投稿內容必須經管理員審核。"
+            ),
+            color=discord.Color.green(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+    async def integrity_check(self) -> str:
+        async with await self.connect() as db:
+            row = await (await db.execute("PRAGMA integrity_check")).fetchone()
+            return str(row[0]) if row else "unknown"
+
+    async def optimize(self) -> None:
+        async with await self.connect() as db:
+            await db.execute("PRAGMA optimize")
+            await db.execute("ANALYZE")
+            await db.commit()
+
+    async def database_stats(self) -> dict[str, int]:
+        tables = {
+            "lineups": "lineups",
+            "approved": "lineups WHERE status='approved'",
+            "pending": "lineups WHERE status='pending'",
+            "favorites": "favorites",
+            "ratings": "ratings",
+            "comments": "comments",
+            "reports_open": "reports WHERE status='open'",
+        }
+        result: dict[str, int] = {}
+        async with await self.connect() as db:
+            for key, source in tables.items():
+                try:
+                    row = await (await db.execute(f"SELECT COUNT(*) FROM {source}")).fetchone()
+                    result[key] = int(row[0]) if row else 0
+                except Exception:
+                    result[key] = 0
+        return result
+
+
+class LineupBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        self.db = Database(DATABASE_PATH)
+        self.session: Optional[aiohttp.ClientSession] = None
+        self.panel_registered = False
+
+    async def api_health(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "version": BOT_VERSION, "latency_ms": round(self.latency*1000), "guilds": len(self.guilds)})
+
+    async def api_lineups(self, request: web.Request) -> web.Response:
+        if PUBLIC_API_KEY and request.headers.get("X-API-Key") != PUBLIC_API_KEY:
+            raise web.HTTPUnauthorized(text="invalid api key")
+        query=(request.query.get("q") or "").strip()
+        rows=await self.db.smart_search(query) if query else await self.db.recent(MAX_API_RESULTS)
+        keys=("id","map_name","agent_name","side","ability","title","start_position","target_position","difficulty","image_url","video_url","source_url")
+        return web.json_response([{k: row[k] for k in keys if k in row.keys()} for row in rows[:MAX_API_RESULTS]])
+
+
+    async def api_stats(self, request: web.Request) -> web.Response:
+        if PUBLIC_API_KEY and request.headers.get("X-API-Key") != PUBLIC_API_KEY:
+            raise web.HTTPUnauthorized(text="invalid api key")
+        stats = await self.db.database_stats()
+        integrity = await self.db.integrity_check()
+        return web.json_response({
+            "ok": integrity.lower() == "ok",
+            "version": BOT_VERSION,
+            "integrity": integrity,
+            "stats": stats,
+        })
+
+    async def start_web_server(self) -> None:
+        app=web.Application(); app.router.add_get('/health', self.api_health); app.router.add_get('/api/v1/lineups', self.api_lineups); app.router.add_get('/api/v1/stats', self.api_stats)
+        self.web_runner=web.AppRunner(app); await self.web_runner.setup()
+        self.web_site=web.TCPSite(self.web_runner, '0.0.0.0', WEB_PORT); await self.web_site.start()
+        log.info('V100 health/API server listening on port %s', WEB_PORT)
+
+    async def setup_hook(self) -> None:
+        await self.db.initialize()
+        await self.start_web_server()
+        self.session = aiohttp.ClientSession(
+            headers={"User-Agent": "VALORANT-Lineup-Discord-Bot/1.0"}
+        )
+        self.add_view(MainPanel(self))
+        if GUILD_ID:
+            guild = discord.Object(id=GUILD_ID)
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+        else:
+            await self.tree.sync()
+        if not self.automatic_backup.is_running():
+            self.automatic_backup.change_interval(hours=AUTO_BACKUP_HOURS)
+            self.automatic_backup.start()
+        asyncio.create_task(self.initial_catalog_sync())
+
+    async def initial_catalog_sync(self) -> None:
+        await self.wait_until_ready()
+        try:
+            await self.sync_catalog()
+        except Exception:
+            log.exception("Initial VALORANT catalog sync failed")
+
+    async def sync_catalog(self) -> tuple[int, int]:
+        if not self.session:
+            raise RuntimeError("HTTP session is not ready")
+        agents, maps = await ValorantCatalog(self.session).fetch()
+        await self.db.sync_catalog(agents, maps)
+        return len(agents), len(maps)
+
+    def create_backup(self) -> Path:
+        backup_dir = Path(BACKUP_PATH)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        target = backup_dir / f"lineups_{stamp}.db"
+        source = Path(DATABASE_PATH)
+        if not source.exists():
+            raise FileNotFoundError(source)
+        with sqlite3.connect(str(source)) as source_db:
+            with sqlite3.connect(str(target)) as target_db:
+                source_db.backup(target_db)
+        backups = sorted(backup_dir.glob("lineups_*.db"), reverse=True)
+        for old in backups[14:]:
+            old.unlink(missing_ok=True)
+        return target
+
+    @tasks.loop(hours=24)
+    async def automatic_backup(self) -> None:
+        try:
+            path = await asyncio.to_thread(self.create_backup)
+            log.info("Automatic database backup created: %s", path)
+        except Exception:
+            log.exception("Automatic database backup failed")
+
+    @automatic_backup.before_loop
+    async def before_automatic_backup(self) -> None:
+        await self.wait_until_ready()
+
+    async def close(self) -> None:
+        if self.automatic_backup.is_running():
+            self.automatic_backup.cancel()
+        if self.session:
+            await self.session.close()
+        web_runner = getattr(self, "web_runner", None)
+        if web_runner:
+            await web_runner.cleanup()
+        await super().close()
+
+    async def on_ready(self) -> None:
+        log.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "?")
+        if PANEL_CHANNEL_ID and not self.panel_registered:
+            channel = self.get_channel(PANEL_CHANNEL_ID)
+            if isinstance(channel, discord.TextChannel):
+                async for message in channel.history(limit=30):
+                    if message.author == self.user and message.embeds:
+                        if message.embeds[0].title == "VALORANT LINEUP DATABASE":
+                            self.panel_registered = True
+                            return
+                await channel.send(embed=panel_embed(), view=MainPanel(self))
+                self.panel_registered = True
+
+
+bot = LineupBot()
+
+
+def panel_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="VALORANT LINEUP DATABASE",
+        description=(
+            "快速尋找角色技能站位、瞄準點與落點。\n\n"
+            "可用智慧關鍵字或精準篩選；所有查詢只會顯示給你，不會洗頻。"
+        ),
+        color=discord.Color.from_rgb(255, 70, 85),
+    )
+    embed.add_field(name="✨ 智慧搜尋", value="支援中文、英文與模糊關鍵字", inline=True)
+    embed.add_field(name="🔎 精準篩選", value="地圖 → 角色 → 攻守 → 技能", inline=True)
+    embed.add_field(name="⭐ 收藏與排行", value="收藏、按讚、熱門與作者排行", inline=True)
+    embed.add_field(name="👤 作者中心", value="投稿紀錄、作者檔案與成就", inline=True)
+    embed.add_field(name="🛡️ 資料安全", value="JSON 匯出與自動 SQLite 備份", inline=True)
+    embed.add_field(name="📤 玩家投稿", value="審核通過後加入資料庫", inline=True)
+    embed.set_footer(text="非 Riot Games 官方產品")
+    return embed
+
+
+@bot.tree.command(name="panel", description="建立 VALORANT Lineup 主面板")
+@app_commands.guild_only()
+async def panel(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=panel_embed(), view=MainPanel(bot))
+
+
+@bot.tree.command(name="sync_valorant", description="同步最新 VALORANT 角色與地圖")
+@app_commands.guild_only()
+async def sync_valorant(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
     try:
-        parsed = urlparse(value.strip())
-    except ValueError:
-        return False
-
-    return (
-        parsed.scheme in {"http", "https"}
-        and bool(parsed.netloc)
-        and "." in parsed.netloc
-        and " " not in value
+        agent_count, map_count = await bot.sync_catalog()
+    except Exception as exc:
+        log.exception("Manual catalog sync failed")
+        await interaction.followup.send(f"❌ 同步失敗：{type(exc).__name__}", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"✅ 同步完成：{agent_count} 位角色、{map_count} 張地圖。",
+        ephemeral=True,
     )
 
 
-def truncate(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
+@bot.tree.command(name="lineup_search", description="用中文或英文智慧搜尋 Lineup")
+@app_commands.describe(query="例如：Ascent Sova A箭")
+@app_commands.guild_only()
+async def lineup_search(interaction: discord.Interaction, query: str) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    rows = await bot.db.smart_search(query)
+    await bot.db.record_search(interaction.user.id, query, len(rows))
+    if rows:
+        await bot.db.record_view(rows[0]["id"], interaction.user.id)
+    if not rows:
+        await interaction.followup.send("找不到符合的 Lineup，請縮短關鍵字或改用主面板精準篩選。", ephemeral=True)
+        return
+    view = SearchResultView(bot, rows, interaction.user.id)
+    await interaction.followup.send(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
 
 
-def user_can_upload(user: discord.abc.User) -> bool:
-    if UPLOAD_ROLE_ID == 0:
-        return True
+@bot.tree.command(name="favorites", description="查看自己的 Lineup 收藏")
+@app_commands.guild_only()
+async def favorites_command(interaction: discord.Interaction) -> None:
+    rows = await bot.db.favorites(interaction.user.id)
+    if not rows:
+        await interaction.response.send_message("你目前沒有收藏。", ephemeral=True)
+        return
+    view = SearchResultView(bot, rows, interaction.user.id)
+    await interaction.response.send_message(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
 
-    if not isinstance(user, discord.Member):
-        return False
 
-    return any(role.id == UPLOAD_ROLE_ID for role in user.roles)
+@bot.tree.command(name="popular_lineups", description="查看熱門 Lineup")
+@app_commands.guild_only()
+async def popular_lineups(interaction: discord.Interaction) -> None:
+    rows = await bot.db.popular()
+    if not rows:
+        await interaction.response.send_message("目前沒有已發布的 Lineup。", ephemeral=True)
+        return
+    view = SearchResultView(bot, rows, interaction.user.id)
+    await interaction.response.send_message(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
 
 
-async def safe_ephemeral_error(
-    interaction: discord.Interaction,
-    message: str,
+@bot.tree.command(name="pending", description="查看待審核 Lineup 投稿")
+@app_commands.guild_only()
+async def pending(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    rows = await bot.db.pending()
+    if not rows:
+        await interaction.response.send_message("✅ 目前沒有待審核投稿。", ephemeral=True)
+        return
+    embeds = [lineup_embed(row, i + 1, len(rows)) for i, row in enumerate(rows[:10])]
+    await interaction.response.send_message(embeds=embeds, ephemeral=True)
+
+
+@bot.tree.command(name="approve", description="通過 Lineup 投稿")
+@app_commands.describe(lineup_id="投稿編號")
+@app_commands.guild_only()
+async def approve(interaction: discord.Interaction, lineup_id: int) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    ok = await bot.db.review(lineup_id, "approved", interaction.user.id)
+    message = f"✅ 已通過投稿 #{lineup_id}。" if ok else "❌ 找不到待審核投稿。"
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.tree.command(name="reject", description="拒絕 Lineup 投稿")
+@app_commands.describe(lineup_id="投稿編號", reason="拒絕原因")
+@app_commands.guild_only()
+async def reject(interaction: discord.Interaction, lineup_id: int, reason: str) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    ok = await bot.db.review(lineup_id, "rejected", interaction.user.id, reason)
+    message = f"✅ 已拒絕投稿 #{lineup_id}。" if ok else "❌ 找不到待審核投稿。"
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.tree.command(name="delete_lineup", description="刪除 Lineup")
+@app_commands.describe(lineup_id="Lineup 編號")
+@app_commands.guild_only()
+async def delete_lineup(interaction: discord.Interaction, lineup_id: int) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    ok = await bot.db.delete_lineup(lineup_id)
+    await interaction.response.send_message(
+        f"✅ 已刪除 #{lineup_id}。" if ok else "❌ 找不到此 Lineup。",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="stats", description="查看 Lineup 資料庫統計")
+@app_commands.guild_only()
+async def stats(interaction: discord.Interaction) -> None:
+    values = await bot.db.stats()
+    embed = discord.Embed(title="📊 Lineup 資料庫統計", color=discord.Color.gold())
+    embed.add_field(name="角色", value=str(values["agents"]))
+    embed.add_field(name="地圖", value=str(values["maps"]))
+    embed.add_field(name="已發布", value=str(values["approved"]))
+    embed.add_field(name="待審核", value=str(values["pending"]))
+    embed.add_field(name="已拒絕", value=str(values["rejected"]))
+    embed.add_field(name="總按讚", value=str(values["likes"]))
+    embed.add_field(name="總收藏", value=str(values["favorites"]))
+    embed.add_field(name="瀏覽紀錄", value=str(values["views"]))
+    embed.add_field(name="搜尋次數", value=str(values["searches"]))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="recent_lineups", description="查看最新發布的 Lineup")
+@app_commands.guild_only()
+async def recent_lineups(interaction: discord.Interaction) -> None:
+    rows = await bot.db.recent()
+    if not rows:
+        await interaction.response.send_message("目前沒有已發布的 Lineup。", ephemeral=True)
+        return
+    await bot.db.record_view(rows[0]["id"], interaction.user.id)
+    view = SearchResultView(bot, rows, interaction.user.id)
+    await interaction.response.send_message(embed=lineup_embed(rows[0], 1, len(rows)), view=view, ephemeral=True)
+
+
+@bot.tree.command(name="my_lineups", description="查看自己的投稿與審核狀態")
+@app_commands.guild_only()
+async def my_lineups(interaction: discord.Interaction) -> None:
+    rows = await bot.db.my_lineups(interaction.user.id)
+    if not rows:
+        await interaction.response.send_message("你目前沒有投稿紀錄。", ephemeral=True)
+        return
+    lines = []
+    labels = {"approved": "✅ 已發布", "pending": "⏳ 待審", "rejected": "❌ 已拒絕"}
+    for row in rows[:20]:
+        lines.append(f"`#{row['id']}` {labels.get(row['status'], row['status'])}｜{row['map_name']}・{row['agent_name']}｜{truncate(row['title'], 45)}")
+    embed = discord.Embed(title="🗂️ 我的 Lineup 投稿", description="\n".join(lines), color=discord.Color.blurple())
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="profile", description="查看 Lineup 作者成就資料")
+@app_commands.describe(member="不填則查看自己")
+@app_commands.guild_only()
+async def profile(interaction: discord.Interaction, member: Optional[discord.Member] = None) -> None:
+    target = member or interaction.user
+    values = await bot.db.author_profile(target.id)
+    embed = discord.Embed(title=f"👤 {target.display_name} 的 Lineup 檔案", color=discord.Color.purple())
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="✅ 已發布", value=str(values["approved"]))
+    embed.add_field(name="⏳ 待審核", value=str(values["pending"]))
+    embed.add_field(name="❌ 已拒絕", value=str(values["rejected"]))
+    embed.add_field(name="❤️ 累計喜歡", value=str(values["likes"]))
+    embed.add_field(name="⭐ 累計收藏", value=str(values["favorites"]))
+    embed.add_field(name="👁️ 瀏覽玩家", value=str(values["views"]))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="leaderboard", description="查看最受歡迎的 Lineup 作者排行榜")
+@app_commands.guild_only()
+async def leaderboard(interaction: discord.Interaction) -> None:
+    rows = await bot.db.leaderboard(10)
+    if not rows:
+        await interaction.response.send_message("排行榜目前沒有資料。", ephemeral=True)
+        return
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for index, row in enumerate(rows):
+        prefix = medals[index] if index < 3 else f"`{index + 1}.`"
+        lines.append(f"{prefix} **{row['submitter_name']}**｜{row['lineup_count']} 篇｜❤️ {row['like_count']}｜⭐ {row['favorite_count']}")
+    embed = discord.Embed(title="🏆 Lineup 作者排行榜", description="\n".join(lines), color=discord.Color.gold())
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="export_json", description="管理員匯出完整 Lineup JSON")
+@app_commands.guild_only()
+async def export_json(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    payload = await bot.db.export_lineups()
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    await interaction.followup.send(
+        content=f"✅ 已匯出 {len(payload)} 筆資料。",
+        file=discord.File(io.BytesIO(raw), filename="valorant_lineups_export.json"),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="backup_db", description="管理員立即備份 SQLite 資料庫")
+@app_commands.guild_only()
+async def backup_db(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        path = await asyncio.to_thread(bot.create_backup)
+    except Exception as exc:
+        await interaction.followup.send(f"❌ 備份失敗：{type(exc).__name__}", ephemeral=True)
+        return
+    await interaction.followup.send(
+        content=f"✅ 備份完成：`{path.name}`",
+        file=discord.File(path, filename=path.name),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="bot_health", description="查看 Bot 與資料庫狀態")
+@app_commands.guild_only()
+async def bot_health(interaction: discord.Interaction) -> None:
+    latency_ms = round(bot.latency * 1000)
+    db_path = Path(DATABASE_PATH)
+    size_kb = round(db_path.stat().st_size / 1024, 1) if db_path.exists() else 0
+    embed = discord.Embed(title="🩺 VALORANT Lineup Bot V100 World Ultimate", color=discord.Color.green())
+    embed.add_field(name="Discord 延遲", value=f"{latency_ms} ms")
+    embed.add_field(name="資料庫大小", value=f"{size_kb} KB")
+    embed.add_field(name="伺服器數", value=str(len(bot.guilds)))
+    embed.add_field(name="自動備份", value=f"每 {AUTO_BACKUP_HOURS} 小時")
+    embed.add_field(name="版本", value=BOT_VERSION)
+    embed.add_field(name="Health API", value=f"`/health`、`/api/v1/stats`（Port {WEB_PORT}）")
+    embed.add_field(name="資料位置", value=f"`{DATABASE_PATH}`", inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="import_json", description="管理員批次匯入 Lineup JSON")
+@app_commands.describe(file="JSON 檔案")
+@app_commands.guild_only()
+async def import_json(interaction: discord.Interaction, file: discord.Attachment) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    if not file.filename.lower().endswith(".json"):
+        await interaction.response.send_message("❌ 請上傳 .json 檔案。", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        raw = await file.read()
+        payload = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(payload, list):
+            raise ValueError("JSON 最外層必須是陣列")
+
+        count = 0
+        for item in payload:
+            required = {
+                "map_name", "agent_name", "side", "ability", "title",
+                "start_position", "target_position",
+            }
+            if not isinstance(item, dict) or not required.issubset(item):
+                continue
+            side = item.get("side", "both")
+            difficulty = item.get("difficulty", "medium")
+            if side not in SIDE_LABELS or difficulty not in DIFFICULTY_LABELS:
+                continue
+            item = dict(item)
+            item.update(
+                {
+                    "submitter_id": interaction.user.id,
+                    "submitter_name": str(interaction.user),
+                    "status": "approved",
+                }
+            )
+            await bot.db.insert_submission(item)
+            count += 1
+    except Exception as exc:
+        await interaction.followup.send(f"❌ 匯入失敗：{exc}", ephemeral=True)
+        return
+
+    await interaction.followup.send(f"✅ 成功匯入 {count} 筆 Lineup。", ephemeral=True)
+
+
+@bot.tree.command(name="rate_lineup", description="替 Lineup 評分 1 到 5 星")
+@app_commands.describe(lineup_id="Lineup 編號", stars="1 到 5 星")
+@app_commands.guild_only()
+async def rate_lineup(interaction: discord.Interaction, lineup_id: int, stars: app_commands.Range[int,1,5]) -> None:
+    try: avg,count=await bot.db.rate_lineup(lineup_id,interaction.user.id,int(stars))
+    except ValueError as exc: await interaction.response.send_message(f"❌ {exc}",ephemeral=True); return
+    await interaction.response.send_message(f"⭐ 已評分 {stars} 星，目前平均 **{avg}/5**（{count} 人）。",ephemeral=True)
+
+@bot.tree.command(name="comments", description="查看 Lineup 留言")
+@app_commands.guild_only()
+async def comments(interaction: discord.Interaction, lineup_id: int) -> None:
+    rows=await bot.db.comments(lineup_id)
+    if not rows: await interaction.response.send_message('目前沒有留言。',ephemeral=True); return
+    lines=[f"**{r['user_name']}**｜{truncate(r['body'],180)}" for r in reversed(rows)]
+    await interaction.response.send_message(embed=discord.Embed(title=f"💬 Lineup #{lineup_id} 留言",description='\n\n'.join(lines),color=discord.Color.blurple()),ephemeral=True)
+
+@bot.tree.command(name="follow_author", description="追蹤或取消追蹤 Lineup 作者")
+@app_commands.guild_only()
+async def follow_author(interaction: discord.Interaction, member: discord.Member) -> None:
+    try: added=await bot.db.toggle_follow(interaction.user.id,member.id)
+    except ValueError as exc: await interaction.response.send_message(f"❌ {exc}",ephemeral=True); return
+    await interaction.response.send_message(f"{'✅ 已追蹤' if added else '已取消追蹤'} {member.mention}。",ephemeral=True)
+
+@bot.tree.command(name="following_feed", description="查看你追蹤作者的最新 Lineup")
+@app_commands.guild_only()
+async def following_feed(interaction: discord.Interaction) -> None:
+    rows=await bot.db.following_feed(interaction.user.id)
+    if not rows: await interaction.response.send_message('追蹤動態目前沒有內容。',ephemeral=True); return
+    view=SearchResultView(bot,rows,interaction.user.id); await interaction.response.send_message(embed=lineup_embed(rows[0],1,len(rows)),view=view,ephemeral=True)
+
+@bot.tree.command(name="history", description="查看最近瀏覽過的 Lineup")
+@app_commands.guild_only()
+async def history(interaction: discord.Interaction) -> None:
+    rows=await bot.db.history(interaction.user.id)
+    if not rows: await interaction.response.send_message('目前沒有瀏覽紀錄。',ephemeral=True); return
+    view=SearchResultView(bot,rows,interaction.user.id); await interaction.response.send_message(embed=lineup_embed(rows[0],1,len(rows)),view=view,ephemeral=True)
+
+@bot.tree.command(name="for_you", description="根據收藏推薦 Lineup")
+@app_commands.guild_only()
+async def for_you(interaction: discord.Interaction) -> None:
+    rows=await bot.db.recommendation(interaction.user.id)
+    if not rows: await interaction.response.send_message('目前沒有足夠資料可推薦。',ephemeral=True); return
+    view=SearchResultView(bot,rows,interaction.user.id); await interaction.response.send_message(embed=lineup_embed(rows[0],1,len(rows)),view=view,ephemeral=True)
+
+@bot.tree.command(name="replay", description="以逐步模式播放一筆 Lineup")
+@app_commands.guild_only()
+async def replay_command(interaction: discord.Interaction, lineup_id: int) -> None:
+    rows=await bot.db.smart_search(str(lineup_id))
+    row=next((x for x in rows if x['id']==lineup_id),None)
+    if row is None:
+        async with await bot.db.connect() as db: row=await (await db.execute("SELECT l.*,0 AS like_count FROM lineups l WHERE id=? AND status='approved'",(lineup_id,))).fetchone()
+    if not row: await interaction.response.send_message('找不到此 Lineup。',ephemeral=True); return
+    view=ReplayView(row,interaction.user.id); await interaction.response.send_message(embed=view.embed(),view=view,ephemeral=True)
+
+@bot.tree.command(name="reports", description="管理員查看待處理檢舉")
+@app_commands.guild_only()
+async def reports(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction): await interaction.response.send_message('❌ 你沒有管理權限。',ephemeral=True); return
+    rows=await bot.db.open_reports()
+    if not rows: await interaction.response.send_message('✅ 沒有待處理檢舉。',ephemeral=True); return
+    lines=[f"`#{r['id']}` Lineup `#{r['lineup_id']}` **{truncate(r['title'],35)}**｜{r['reporter_name']}：{truncate(r['reason'],90)}" for r in rows]
+    await interaction.response.send_message(embed=discord.Embed(title='🚩 待處理檢舉',description='\n'.join(lines),color=discord.Color.orange()),ephemeral=True)
+
+@bot.tree.command(name="resolve_report", description="管理員處理檢舉")
+@app_commands.describe(report_id="檢舉編號", action="resolved 或 dismissed", note="處理說明")
+@app_commands.guild_only()
+async def resolve_report(interaction: discord.Interaction, report_id: int, action: str, note: str='') -> None:
+    if not admin_check(interaction): await interaction.response.send_message('❌ 你沒有管理權限。',ephemeral=True); return
+    try: ok=await bot.db.resolve_report(report_id,interaction.user.id,action.lower(),note)
+    except ValueError: await interaction.response.send_message('action 只能是 resolved 或 dismissed。',ephemeral=True); return
+    if ok: await bot.db.add_audit(interaction.user.id,'resolve_report','report',str(report_id),f'{action}: {note}')
+    await interaction.response.send_message('✅ 已處理。' if ok else '❌ 找不到未處理的檢舉。',ephemeral=True)
+
+@bot.tree.command(name="submit_media", description="直接使用 Discord 附件投稿 Lineup")
+@app_commands.describe(map_name="地圖",agent_name="角色",side="attack/defense/both",ability="技能",title="標題",start_position="起點",target_position="落點",media="圖片或影片附件",steps="操作步驟")
+@app_commands.guild_only()
+async def submit_media(interaction: discord.Interaction, map_name: str, agent_name: str, side: str, ability: str, title: str, start_position: str, target_position: str, media: discord.Attachment, steps: str='') -> None:
+    side=side.lower().strip()
+    if side not in SIDE_LABELS: await interaction.response.send_message('side 只能是 attack、defense 或 both。',ephemeral=True); return
+    is_image=(media.content_type or '').startswith('image/')
+    is_video=(media.content_type or '').startswith('video/')
+    if not (is_image or is_video): await interaction.response.send_message('附件必須是圖片或影片。',ephemeral=True); return
+    lineup_id=await bot.db.insert_submission({'map_name':map_name,'agent_name':agent_name,'side':side,'ability':ability,'title':title,'start_position':start_position,'target_position':target_position,'aim_description':'','steps':steps,'difficulty':'medium','image_url':media.url if is_image else None,'video_url':media.url if is_video else None,'source_url':media.url,'submitter_id':interaction.user.id,'submitter_name':str(interaction.user),'status':'pending'})
+    await interaction.response.send_message(f'✅ 附件投稿成功，編號 **#{lineup_id}**，等待管理員審核。',ephemeral=True)
+
+
+@bot.tree.command(name="system_check", description="檢查 V100 系統與資料庫完整性")
+@app_commands.guild_only()
+async def system_check(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    integrity = await bot.db.integrity_check()
+    stats = await bot.db.database_stats()
+    db_path = Path(DATABASE_PATH)
+    size_mb = round(db_path.stat().st_size / 1024 / 1024, 2) if db_path.exists() else 0
+    healthy = integrity.lower() == "ok"
+    embed = discord.Embed(
+        title="🛡️ V100 系統完整性檢查",
+        color=discord.Color.green() if healthy else discord.Color.red(),
+    )
+    embed.add_field(name="資料庫完整性", value=f"`{integrity}`", inline=False)
+    embed.add_field(name="已發布 Lineup", value=str(stats.get("approved", 0)))
+    embed.add_field(name="待審核", value=str(stats.get("pending", 0)))
+    embed.add_field(name="收藏數", value=str(stats.get("favorites", 0)))
+    embed.add_field(name="評分數", value=str(stats.get("ratings", 0)))
+    embed.add_field(name="未處理檢舉", value=str(stats.get("reports_open", 0)))
+    embed.add_field(name="資料庫大小", value=f"{size_mb} MB")
+    embed.add_field(name="版本", value=BOT_VERSION, inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="optimize_db", description="管理員最佳化 Lineup 資料庫")
+@app_commands.guild_only()
+async def optimize_db(interaction: discord.Interaction) -> None:
+    if not admin_check(interaction):
+        await interaction.response.send_message("❌ 你沒有管理權限。", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        backup = await asyncio.to_thread(bot.create_backup)
+        await bot.db.optimize()
+        integrity = await bot.db.integrity_check()
+        await bot.db.add_audit(
+            interaction.user.id, "optimize_db", "database", DATABASE_PATH,
+            f"backup={backup.name}; integrity={integrity}"
+        )
+    except Exception as exc:
+        log.exception("Database optimization failed")
+        await interaction.followup.send(f"❌ 最佳化失敗：{type(exc).__name__}", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"✅ 資料庫已安全備份並完成最佳化。\n完整性：`{integrity}`\n備份：`{backup.name}`",
+        ephemeral=True,
+    )
+
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction, error: app_commands.AppCommandError
 ) -> None:
+    log.exception("App command error", exc_info=error)
+    message = "❌ 執行時發生錯誤，請稍後再試。"
     if interaction.response.is_done():
         await interaction.followup.send(message, ephemeral=True)
     else:
         await interaction.response.send_message(message, ephemeral=True)
 
 
-# ============================================================
-# 上傳流程
-# 1. 常駐面板按鈕
-# 2. 私人下拉選擇地圖、定位、特務
-# 3. 按下一步後開啟 Modal
-# ============================================================
-
-class UploadMapSelect(discord.ui.Select):
-    def __init__(self) -> None:
-        super().__init__(
-            placeholder="① 選擇地圖",
-            min_values=1,
-            max_values=1,
-            options=make_options(MAPS),
-            custom_id="lineup:upload:map",
-            row=0,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = self.view
-        assert isinstance(view, UploadSelectionView)
-        view.selected_map = self.values[0]
-        view.refresh()
-        await interaction.response.edit_message(
-            embed=view.build_embed(),
-            view=view,
-        )
-
-
-class UploadRoleSelect(discord.ui.Select):
-    def __init__(self) -> None:
-        super().__init__(
-            placeholder="② 選擇特務定位",
-            min_values=1,
-            max_values=1,
-            options=make_options(tuple(AGENTS_BY_ROLE.keys())),
-            custom_id="lineup:upload:role",
-            row=1,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = self.view
-        assert isinstance(view, UploadSelectionView)
-        view.selected_role = self.values[0]
-        view.selected_agent = None
-        view.refresh()
-        await interaction.response.edit_message(
-            embed=view.build_embed(),
-            view=view,
-        )
-
-
-class UploadAgentSelect(discord.ui.Select):
-    def __init__(self, role_name: str | None) -> None:
-        if role_name:
-            options = make_options(AGENTS_BY_ROLE[role_name])
-            disabled = False
-            placeholder = "③ 選擇特務"
-        else:
-            options = [
-                discord.SelectOption(
-                    label="請先選擇定位",
-                    value="__disabled__",
-                )
-            ]
-            disabled = True
-            placeholder = "③ 請先選擇特務定位"
-
-        super().__init__(
-            placeholder=placeholder,
-            min_values=1,
-            max_values=1,
-            options=options,
-            disabled=disabled,
-            custom_id="lineup:upload:agent",
-            row=2,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = self.view
-        assert isinstance(view, UploadSelectionView)
-        view.selected_agent = self.values[0]
-        view.refresh()
-        await interaction.response.edit_message(
-            embed=view.build_embed(),
-            view=view,
-        )
-
-
-class UploadSelectionView(discord.ui.View):
-    def __init__(self, owner_id: int) -> None:
-        super().__init__(timeout=300)
-        self.owner_id = owner_id
-        self.selected_map: str | None = None
-        self.selected_role: str | None = None
-        self.selected_agent: str | None = None
-        self.refresh()
-
-    async def interaction_check(
-        self,
-        interaction: discord.Interaction,
-    ) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "這是其他使用者的私人上傳面板。",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    def refresh(self) -> None:
-        self.clear_items()
-        self.add_item(UploadMapSelect())
-        self.add_item(UploadRoleSelect())
-        self.add_item(UploadAgentSelect(self.selected_role))
-
-        next_button = discord.ui.Button(
-            label="下一步：填寫影片資料",
-            emoji="📝",
-            style=discord.ButtonStyle.primary,
-            custom_id="lineup:upload:open_modal",
-            disabled=not (self.selected_map and self.selected_agent),
-            row=3,
-        )
-        next_button.callback = self.open_modal
-        self.add_item(next_button)
-
-        cancel_button = discord.ui.Button(
-            label="取消",
-            style=discord.ButtonStyle.secondary,
-            custom_id="lineup:upload:cancel",
-            row=3,
-        )
-        cancel_button.callback = self.cancel
-        self.add_item(cancel_button)
-
-    def build_embed(self) -> discord.Embed:
-        embed = discord.Embed(
-            title="📤 上傳 VALORANT Lineup",
-            description=(
-                "請依序選擇地圖、特務定位與特務，"
-                "完成後按下「下一步」。"
-            ),
-            color=EMBED_COLOR,
-        )
-        embed.add_field(
-            name="地圖",
-            value=self.selected_map or "尚未選擇",
-            inline=False,
-        )
-        embed.add_field(
-            name="特務",
-            value=self.selected_agent or "尚未選擇",
-            inline=False,
-        )
-        embed.set_footer(text="此操作介面只有你看得到，5 分鐘後失效。")
-        return embed
-
-    async def open_modal(self, interaction: discord.Interaction) -> None:
-        if not self.selected_map or not self.selected_agent:
-            await interaction.response.send_message(
-                "請先選完地圖與特務。",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.send_modal(
-            LineupUploadModal(
-                map_name=self.selected_map,
-                agent_name=self.selected_agent,
-            )
-        )
-
-    async def cancel(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(
-            content="已取消上傳。",
-            embed=None,
-            view=None,
-        )
-
-    async def on_timeout(self) -> None:
-        self.stop()
-
-
-class LineupUploadModal(
-    discord.ui.Modal,
-    title="填寫 Lineup 資料",
-):
-    video_url = discord.ui.TextInput(
-        label="影片連結",
-        placeholder="https://youtube.com/...、https://instagram.com/...",
-        style=discord.TextStyle.short,
-        min_length=8,
-        max_length=500,
-        required=True,
-    )
-
-    lineup_title = discord.ui.TextInput(
-        label="標題／說明",
-        placeholder="例如：A 點防守偵查箭",
-        style=discord.TextStyle.paragraph,
-        min_length=2,
-        max_length=300,
-        required=True,
-    )
-
-    def __init__(self, *, map_name: str, agent_name: str) -> None:
-        super().__init__(timeout=300, custom_id="lineup:upload:modal")
-        self.map_name = map_name
-        self.agent_name = agent_name
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        url = str(self.video_url).strip()
-        title = str(self.lineup_title).strip()
-
-        if not user_can_upload(interaction.user):
-            await interaction.response.send_message(
-                "你沒有上傳 Lineup 的權限。",
-                ephemeral=True,
-            )
-            return
-
-        if self.map_name not in MAPS or self.agent_name not in ALL_AGENTS:
-            await interaction.response.send_message(
-                "地圖或特務資料無效，請重新操作。",
-                ephemeral=True,
-            )
-            return
-
-        if not is_valid_video_url(url):
-            await interaction.response.send_message(
-                "影片連結格式不正確，請輸入完整的 http:// 或 https:// 網址。",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
-        lineup_id = await database.add_lineup(
-            map_name=self.map_name,
-            agent_name=self.agent_name,
-            title=title,
-            video_url=url,
-            uploader_id=interaction.user.id,
-            uploader_name=str(interaction.user),
-        )
-
-        embed = discord.Embed(
-            title="✅ Lineup 上傳成功",
-            color=0x57F287,
-        )
-        embed.add_field(name="編號", value=f"`#{lineup_id}`", inline=True)
-        embed.add_field(name="地圖", value=self.map_name, inline=False)
-        embed.add_field(name="特務", value=self.agent_name, inline=False)
-        embed.add_field(name="標題", value=title, inline=False)
-        embed.add_field(
-            name="影片",
-            value=f"[點此開啟影片]({url})",
-            inline=False,
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-    ) -> None:
-        logger.exception("Lineup Modal 發生錯誤", exc_info=error)
-        await safe_ephemeral_error(
-            interaction,
-            "上傳時發生錯誤，請稍後再試。",
-        )
-
-
-class PersistentUploadPanel(discord.ui.View):
-    """timeout=None + 固定 custom_id，讓機器人重啟後按鈕仍可使用。"""
-
-    def __init__(self) -> None:
-        super().__init__(timeout=None)
-
-    @discord.ui.button(
-        label="上傳 Lineup",
-        emoji="📤",
-        style=discord.ButtonStyle.primary,
-        custom_id="lineup:persistent:upload",
-    )
-    async def upload_button(
-        self,
-        interaction: discord.Interaction,
-        _: discord.ui.Button,
-    ) -> None:
-        if not user_can_upload(interaction.user):
-            await interaction.response.send_message(
-                "你沒有上傳 Lineup 的權限。",
-                ephemeral=True,
-            )
-            return
-
-        view = UploadSelectionView(owner_id=interaction.user.id)
-        await interaction.response.send_message(
-            embed=view.build_embed(),
-            view=view,
-            ephemeral=True,
-        )
-
-
-# ============================================================
-# 查詢流程
-#
-# 常駐查詢面板提供地圖與定位下拉選單。
-# 選擇任一項後，機器人會開啟該使用者專屬的私人查詢面板，
-# 避免多人同時操作同一則常駐訊息時互相覆蓋選項。
-# ============================================================
-
-class PublicMapSelect(discord.ui.Select):
-    def __init__(self) -> None:
-        super().__init__(
-            placeholder="選擇地圖，開啟私人查詢面板",
-            min_values=1,
-            max_values=1,
-            options=make_options(MAPS),
-            custom_id="lineup:query:public_map",
-            row=0,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = QuerySessionView(
-            owner_id=interaction.user.id,
-            selected_map=self.values[0],
-        )
-        await interaction.response.send_message(
-            embed=view.build_embed(),
-            view=view,
-            ephemeral=True,
-        )
-
-
-class PublicRoleSelect(discord.ui.Select):
-    def __init__(self) -> None:
-        super().__init__(
-            placeholder="選擇特務定位，開啟私人查詢面板",
-            min_values=1,
-            max_values=1,
-            options=make_options(tuple(AGENTS_BY_ROLE.keys())),
-            custom_id="lineup:query:public_role",
-            row=1,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = QuerySessionView(
-            owner_id=interaction.user.id,
-            selected_role=self.values[0],
-        )
-        await interaction.response.send_message(
-            embed=view.build_embed(),
-            view=view,
-            ephemeral=True,
-        )
-
-
-class PersistentQueryPanel(discord.ui.View):
-    def __init__(self) -> None:
-        super().__init__(timeout=None)
-        self.add_item(PublicMapSelect())
-        self.add_item(PublicRoleSelect())
-
-
-class QueryMapSelect(discord.ui.Select):
-    def __init__(self, selected_map: str | None) -> None:
-        options = []
-        for map_name in MAPS:
-            options.append(
-                discord.SelectOption(
-                    label=map_name,
-                    value=map_name,
-                    default=(map_name == selected_map),
-                )
-            )
-
-        super().__init__(
-            placeholder="① 選擇地圖",
-            min_values=1,
-            max_values=1,
-            options=options,
-            custom_id="lineup:query:session_map",
-            row=0,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = self.view
-        assert isinstance(view, QuerySessionView)
-        view.selected_map = self.values[0]
-        view.page = 0
-        view.refresh()
-        await view.update_results(interaction)
-
-
-class QueryRoleSelect(discord.ui.Select):
-    def __init__(self, selected_role: str | None) -> None:
-        options = []
-        for role_name in AGENTS_BY_ROLE:
-            options.append(
-                discord.SelectOption(
-                    label=role_name,
-                    value=role_name,
-                    default=(role_name == selected_role),
-                )
-            )
-
-        super().__init__(
-            placeholder="② 選擇特務定位",
-            min_values=1,
-            max_values=1,
-            options=options,
-            custom_id="lineup:query:session_role",
-            row=1,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = self.view
-        assert isinstance(view, QuerySessionView)
-        view.selected_role = self.values[0]
-        view.selected_agent = None
-        view.results = []
-        view.page = 0
-        view.refresh()
-        await interaction.response.edit_message(
-            embed=view.build_embed(),
-            view=view,
-        )
-
-
-class QueryAgentSelect(discord.ui.Select):
-    def __init__(
-        self,
-        selected_role: str | None,
-        selected_agent: str | None,
-    ) -> None:
-        if selected_role:
-            options = [
-                discord.SelectOption(
-                    label=agent,
-                    value=agent,
-                    default=(agent == selected_agent),
-                )
-                for agent in AGENTS_BY_ROLE[selected_role]
-            ]
-            disabled = False
-            placeholder = "③ 選擇特務並立即查詢"
-        else:
-            options = [
-                discord.SelectOption(
-                    label="請先選擇定位",
-                    value="__disabled__",
-                )
-            ]
-            disabled = True
-            placeholder = "③ 請先選擇特務定位"
-
-        super().__init__(
-            placeholder=placeholder,
-            min_values=1,
-            max_values=1,
-            options=options,
-            disabled=disabled,
-            custom_id="lineup:query:session_agent",
-            row=2,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        view = self.view
-        assert isinstance(view, QuerySessionView)
-        view.selected_agent = self.values[0]
-        view.page = 0
-        view.refresh()
-        await view.update_results(interaction)
-
-
-class QuerySessionView(discord.ui.View):
-    def __init__(
-        self,
-        *,
-        owner_id: int,
-        selected_map: str | None = None,
-        selected_role: str | None = None,
-    ) -> None:
-        super().__init__(timeout=300)
-        self.owner_id = owner_id
-        self.selected_map = selected_map
-        self.selected_role = selected_role
-        self.selected_agent: str | None = None
-        self.results: list[Lineup] = []
-        self.page = 0
-        self.refresh()
-
-    async def interaction_check(
-        self,
-        interaction: discord.Interaction,
-    ) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "這是其他使用者的私人查詢面板。",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    def refresh(self) -> None:
-        self.clear_items()
-        self.add_item(QueryMapSelect(self.selected_map))
-        self.add_item(QueryRoleSelect(self.selected_role))
-        self.add_item(
-            QueryAgentSelect(self.selected_role, self.selected_agent)
-        )
-
-        total_pages = max(
-            1,
-            (len(self.results) + RESULTS_PER_PAGE - 1)
-            // RESULTS_PER_PAGE,
-        )
-
-        previous_button = discord.ui.Button(
-            label="上一頁",
-            emoji="⬅️",
-            style=discord.ButtonStyle.secondary,
-            disabled=(self.page <= 0 or not self.results),
-            custom_id="lineup:query:previous",
-            row=3,
-        )
-        previous_button.callback = self.previous_page
-        self.add_item(previous_button)
-
-        next_button = discord.ui.Button(
-            label="下一頁",
-            emoji="➡️",
-            style=discord.ButtonStyle.secondary,
-            disabled=(
-                not self.results
-                or self.page >= total_pages - 1
-            ),
-            custom_id="lineup:query:next",
-            row=3,
-        )
-        next_button.callback = self.next_page
-        self.add_item(next_button)
-
-        close_button = discord.ui.Button(
-            label="關閉",
-            style=discord.ButtonStyle.danger,
-            custom_id="lineup:query:close",
-            row=3,
-        )
-        close_button.callback = self.close
-        self.add_item(close_button)
-
-    async def update_results(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        if self.selected_map and self.selected_agent:
-            await interaction.response.defer()
-            self.results = await database.get_lineups(
-                self.selected_map,
-                self.selected_agent,
-            )
-            self.page = 0
-            self.refresh()
-            await interaction.edit_original_response(
-                embed=self.build_embed(),
-                view=self,
-            )
-        else:
-            await interaction.response.edit_message(
-                embed=self.build_embed(),
-                view=self,
-            )
-
-    def build_embed(self) -> discord.Embed:
-        embed = discord.Embed(
-            title="🎯 VALORANT Lineup 查詢",
-            color=EMBED_COLOR,
-        )
-        embed.add_field(
-            name="地圖",
-            value=self.selected_map or "尚未選擇",
-            inline=True,
-        )
-        embed.add_field(
-            name="特務",
-            value=self.selected_agent or "尚未選擇",
-            inline=True,
-        )
-
-        if not self.selected_map or not self.selected_agent:
-            embed.description = (
-                "請依序選擇地圖、特務定位與特務。"
-                "選好特務後會自動搜尋，不需要再按查詢按鈕。"
-            )
-            embed.set_footer(text="私人面板將於 5 分鐘後失效。")
-            return embed
-
-        if not self.results:
-            embed.description = (
-                "目前沒有找到符合條件的 Lineup。\n"
-                "可以到上傳面板新增第一支影片！"
-            )
-            embed.set_footer(text="搜尋結果：0 筆")
-            return embed
-
-        start = self.page * RESULTS_PER_PAGE
-        end = start + RESULTS_PER_PAGE
-        page_items = self.results[start:end]
-
-        lines = []
-        for lineup in page_items:
-            safe_title = truncate(
-                lineup.title.replace("[", "［").replace("]", "］"),
-                180,
-            )
-            lines.append(
-                f"**`#{lineup.id}` {safe_title}**\n"
-                f"🔗 [點此開啟影片]({lineup.video_url})\n"
-                f"👤 上傳者：{discord.utils.escape_markdown(lineup.uploader_name)}"
-            )
-
-        embed.description = "\n\n".join(lines)
-
-        total_pages = (
-            len(self.results) + RESULTS_PER_PAGE - 1
-        ) // RESULTS_PER_PAGE
-        embed.set_footer(
-            text=(
-                f"共 {len(self.results)} 筆｜"
-                f"第 {self.page + 1}/{total_pages} 頁"
-            )
-        )
-        return embed
-
-    async def previous_page(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        if self.page > 0:
-            self.page -= 1
-        self.refresh()
-        await interaction.response.edit_message(
-            embed=self.build_embed(),
-            view=self,
-        )
-
-    async def next_page(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        total_pages = max(
-            1,
-            (len(self.results) + RESULTS_PER_PAGE - 1)
-            // RESULTS_PER_PAGE,
-        )
-        if self.page < total_pages - 1:
-            self.page += 1
-        self.refresh()
-        await interaction.response.edit_message(
-            embed=self.build_embed(),
-            view=self,
-        )
-
-    async def close(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(
-            content="查詢面板已關閉。",
-            embed=None,
-            view=None,
-        )
-
-    async def on_timeout(self) -> None:
-        self.stop()
-
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-        item: discord.ui.Item[discord.ui.View],
-    ) -> None:
-        logger.exception(
-            "查詢 View 發生錯誤，元件=%r",
-            item,
-            exc_info=error,
-        )
-        await safe_ephemeral_error(
-            interaction,
-            "查詢時發生錯誤，請稍後再試。",
-        )
-
-
-
-
-# ============================================================
-# 組隊功能
-# ============================================================
-
-AUTO_VOICE_CHANNELS: set[int] = set()
-
-class TeamRoom:
-    def __init__(self, code: str, host_id: int, team_size: int, guild_id: int, game_code: str | None = None):
-        self.code = code
-        self.host_id = host_id
-        self.team_size = team_size
-        self.members: list[int] = [host_id]
-        self.guild_id = guild_id
-        self.game_code = game_code
-        self.closed = False
-
-TEAM_ROOMS: dict[str, TeamRoom] = {}
-
-def generate_team_room_code() -> str:
-    while True:
-        code = str(random.randint(1000, 9999))
-        if code not in TEAM_ROOMS:
-            return code
-
-def build_team_room_embed(room: TeamRoom) -> discord.Embed:
-    members = "\n".join(f"{i+1}. <@{uid}>" for i, uid in enumerate(room.members)) or "尚無成員"
-    game_code = f"`{room.game_code}`" if room.game_code else "房主尚未提供"
-    embed = discord.Embed(
-        title=f"🎮 房間 #{room.code}",
-        description=f"房主：<@{room.host_id}>\n🎯 遊戲房號：{game_code}\n人數：{len(room.members)}/{room.team_size}\n\n成員：\n{members}",
-        color=discord.Color.blue(),
-    )
-    embed.set_footer(text="點下方按鈕加入或離開房間")
-    return embed
-
-async def create_team_voice_channel(guild: discord.Guild, text_channel, room: TeamRoom):
-    try:
-        channel = await guild.create_voice_channel(
-            name=f"🎮 房間-{room.code}",
-            category=getattr(text_channel, "category", None),
-            reason="組隊人數已滿，自動建立語音頻道",
-        )
-        AUTO_VOICE_CHANNELS.add(channel.id)
-        return channel
-    except (discord.Forbidden, discord.HTTPException):
-        return None
-
-class TeamCreateRoomModal(discord.ui.Modal, title="建立組隊房間"):
-    team_size_input = discord.ui.TextInput(label="需要幾個人？（2-10）", placeholder="例如：5", max_length=2)
-    game_code_input = discord.ui.TextInput(label="遊戲房號（選填）", placeholder="例如：ABC123", required=False, max_length=30)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw = self.team_size_input.value.strip()
-        if not raw.isdigit() or not 2 <= int(raw) <= 10:
-            await interaction.response.send_message("人數請輸入 2 到 10。", ephemeral=True)
-            return
-        code = generate_team_room_code()
-        room = TeamRoom(code, interaction.user.id, int(raw), interaction.guild_id or 0, self.game_code_input.value.strip() or None)
-        TEAM_ROOMS[code] = room
-        await interaction.response.send_message(embed=build_team_room_embed(room), view=TeamRoomView(code))
-
-class TeamPanelView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="🆕 創建房間", style=discord.ButtonStyle.success, custom_id="team_panel_create_room")
-    async def create_room(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(TeamCreateRoomModal())
-
-    @discord.ui.button(label="📋 房間列表", style=discord.ButtonStyle.primary, custom_id="team_panel_list_rooms")
-    async def list_rooms(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        rooms = [r for r in TEAM_ROOMS.values() if r.guild_id == interaction.guild_id and not r.closed]
-        if not rooms:
-            await interaction.response.send_message("目前沒有開放中的房間。", ephemeral=True)
-            return
-        embed = discord.Embed(title="📋 開放中的房間", color=discord.Color.gold())
-        for room in rooms:
-            embed.add_field(name=f"房間 #{room.code}", value=f"房主：<@{room.host_id}>\n人數：{len(room.members)}/{room.team_size}", inline=True)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-class TeamRoomView(discord.ui.View):
-    def __init__(self, room_code: str):
-        super().__init__(timeout=None)
-        self.room_code = room_code
-        for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                child.custom_id = f"{child.custom_id}:{room_code}"
-
-    @discord.ui.button(label="加入房間", style=discord.ButtonStyle.success, custom_id="team_room_join")
-    async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        room = TEAM_ROOMS.get(self.room_code)
-        if not room or room.closed:
-            await interaction.response.send_message("房間已關閉。", ephemeral=True); return
-        if interaction.user.id in room.members:
-            await interaction.response.send_message("你已在房間內。", ephemeral=True); return
-        if len(room.members) >= room.team_size:
-            await interaction.response.send_message("房間已滿。", ephemeral=True); return
-        room.members.append(interaction.user.id)
-        if len(room.members) >= room.team_size:
-            room.closed = True
-            voice = await create_team_voice_channel(interaction.guild, interaction.channel, room)
-            text = " ".join(f"<@{uid}>" for uid in room.members) + "\n\n人到齊了，準備開局！"
-            if voice: text += f"\n🔊 語音頻道：{voice.mention}"
-            for child in self.children: child.disabled = True
-            await interaction.response.edit_message(embed=discord.Embed(title=f"✅ 房間 #{room.code} 已滿", description=text, color=discord.Color.red()), view=self)
-            TEAM_ROOMS.pop(room.code, None)
-        else:
-            await interaction.response.edit_message(embed=build_team_room_embed(room), view=self)
-
-    @discord.ui.button(label="離開房間", style=discord.ButtonStyle.danger, custom_id="team_room_leave")
-    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        room = TEAM_ROOMS.get(self.room_code)
-        if not room or room.closed:
-            await interaction.response.send_message("房間已關閉。", ephemeral=True); return
-        if interaction.user.id not in room.members:
-            await interaction.response.send_message("你不在房間內。", ephemeral=True); return
-        if interaction.user.id == room.host_id:
-            room.closed = True; TEAM_ROOMS.pop(room.code, None)
-            for child in self.children: child.disabled = True
-            await interaction.response.edit_message(embed=discord.Embed(title=f"🚪 房間 #{room.code} 已解散", color=discord.Color.greyple()), view=self)
-            return
-        room.members.remove(interaction.user.id)
-        await interaction.response.edit_message(embed=build_team_room_embed(room), view=self)
-
-def build_team_panel_embed() -> discord.Embed:
-    return discord.Embed(title="🎮 VALORANT 組隊中心", description="點按鈕建立房間或查看目前房間，全程不需要輸入指令。", color=discord.Color.dark_red())
-
-# ============================================================
-# 錯誤代碼功能
-# ============================================================
-ERROR_CATEGORIES = {'connection': {'key': 'connection', 'label': '連線與登入問題', 'emoji': '🔌', 'color': 3900150, 'description': '登入卡住、連不上伺服器、找不到節點...這裡幾乎都是網路或伺服器的鍋。'}, 'client': {'key': 'client', 'label': '客戶端與系統問題', 'emoji': '💻', 'color': 16096779, 'description': 'Riot 客戶端、聊天室、隊伍系統、商城讀取失敗，通常重啟就能解。'}, 'vanguard': {'key': 'vanguard', 'label': 'Vanguard 防作弊問題', 'emoji': '🛡️', 'color': 9133302, 'description': '反作弊驅動沒啟動、虛擬機偵測...動到系統核心層的錯誤都在這。'}, 'account': {'key': 'account', 'label': '帳號與處罰問題', 'emoji': '🚫', 'color': 15680580, 'description': '封鎖、停權、硬體封鎖，這類問題通常無法自己排除，需要聯絡官方。'}}
-ERROR_CODES = [{'code': '0', 'category': 'connection', 'title': '連線錯誤', 'meaning': 'VALORANT 與伺服器之間的連線發生問題。', 'solution': '請重新啟動**特戰英豪**與 **Riot 客戶端**。若持續發生，檢查網路是否正常、路由器重開機也有機會解決。'}, {'code': '1', 'category': 'connection', 'title': '連線錯誤', 'meaning': '與伺服器連線時發生一般性錯誤。', 'solution': '請重新啟動**特戰英豪**與 **Riot 客戶端**。'}, {'code': '4', 'category': 'connection', 'title': '顯示名稱（Riot ID）無效', 'meaning': '你目前的 Riot ID 有問題（可能包含不允許的字元或格式錯誤）。', 'solution': '前往 [account.riotgames.com/riot-id](https://account.riotgames.com/riot-id) 修改你的 Riot ID。'}, {'code': '5', 'category': 'connection', 'title': '帳號已在其他裝置登入', 'meaning': '偵測到同一組帳號在別的裝置或視窗中處於登入狀態。', 'solution': '請**登出所有裝置**上的帳號，再重新登入一次。'}, {'code': '7', 'category': 'account', 'title': '無法連接工作階段服務', 'meaning': '帳號可能被停權，或平台端發生問題。', 'solution': '請檢查電子信箱是否有停權通知；同時可查看 [VALORANT Discord](https://discord.gg/valorant) 或官網公告，確認是否為平台性問題。'}, {'code': '8–21', 'category': 'client', 'title': 'Riot 客戶端問題', 'meaning': 'Riot 客戶端啟動或執行過程發生一般性錯誤（涵蓋代碼 8 至 21）。', 'solution': '請重新啟動 **Riot 客戶端**即可，這一段代碼多半是暫時性小問題。'}, {'code': '29', 'category': 'connection', 'title': '網路問題', 'meaning': '防火牆可能擋住了特戰英豪的連線。', 'solution': '請確認**防火牆**允許特戰英豪的連線通過。可參考官方防火牆設定教學調整規則。'}, {'code': '31', 'category': 'client', 'title': '無法取得玩家名稱資訊', 'meaning': '客戶端讀取玩家資料時失敗。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '33', 'category': 'client', 'title': 'Riot 客戶端行程已被關閉', 'meaning': 'Riot 客戶端的背景程序意外被終止。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '38', 'category': 'connection', 'title': '連線錯誤', 'meaning': 'VALORANT 與伺服器之間的連線發生問題。', 'solution': '請重新啟動**特戰英豪**與 **Riot 客戶端**。'}, {'code': '39', 'category': 'connection', 'title': '伺服器無法使用', 'meaning': '伺服器可能正在進行排定或緊急維護。', 'solution': '請稍後再嘗試登入，通常維護結束後就會恢復正常。'}, {'code': '43', 'category': 'connection', 'title': '系統逾時', 'meaning': '某個系統在等待回應時逾時。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '44', 'category': 'vanguard', 'title': 'Vanguard 未初始化', 'meaning': 'Riot Vanguard 反作弊驅動未能成功啟動。', 'solution': '請重新啟動 **Riot 客戶端**；若問題持續，請先**解除安裝 Riot Vanguard**，再重新啟動特戰英豪讓它自動重裝。'}, {'code': '45', 'category': 'vanguard', 'title': 'Vanguard 需要重新啟動', 'meaning': 'Vanguard 服務需要重新載入。', 'solution': '請重新啟動 **Riot 客戶端**；若問題持續，請**解除安裝 Riot Vanguard** 後再重新安裝一次。'}, {'code': '46', 'category': 'connection', 'title': '平台停機', 'meaning': '這是官方排定的維護停機時間，工程團隊正在維護系統。', 'solution': '請稍後再嘗試登入即可，無需進行任何排解動作。'}, {'code': '49', 'category': 'client', 'title': '聊天室未初始化', 'meaning': '文字聊天功能啟動失敗。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '50', 'category': 'client', 'title': '語音未初始化', 'meaning': '語音聊天功能啟動失敗。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '51', 'category': 'client', 'title': '建立隊伍發生問題', 'meaning': '組隊系統出現異常，無法建立或加入隊伍。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '52', 'category': 'client', 'title': '無法取得玩家技能資訊', 'meaning': '段位／技能資料讀取失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生，先查看官網公告是否為已知問題，沒有的話再送出客服單。'}, {'code': '53', 'category': 'client', 'title': 'Riot 客戶端聊天問題', 'meaning': '客戶端聊天系統發生錯誤。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生，請留意官網公告，或送出客服單回報。'}, {'code': '54', 'category': 'client', 'title': '內容服務失敗', 'meaning': '無法從伺服器取得遊戲內容資料。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '55', 'category': 'client', 'title': '應用程式修復管理員初始化失敗', 'meaning': '客戶端內部修復機制啟動失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生請送出客服單。'}, {'code': '56', 'category': 'client', 'title': '法律資訊初始化失敗', 'meaning': '客戶端讀取條款／法律資訊時失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生請送出客服單。'}, {'code': '57', 'category': 'client', 'title': '玩家關聯性初始化失敗', 'meaning': '玩家帳號關聯資料讀取失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生請送出客服單。'}, {'code': '58', 'category': 'client', 'title': 'RSO 驗證失敗', 'meaning': 'Riot 帳號登入驗證（RSO）流程失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生請送出客服單。'}, {'code': '59', 'category': 'connection', 'title': '登入佇列權杖取得失敗', 'meaning': '排隊登入系統發生異常。', 'solution': '請重新啟動 **Riot 客戶端**，並留意官網是否有登入異常的公告。'}, {'code': '60', 'category': 'client', 'title': '更新初始化失敗', 'meaning': '客戶端啟動流程中的更新程序出錯。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '61', 'category': 'account', 'title': '帳號已遭封鎖', 'meaning': '這組帳號已被 Riot 官方封鎖，無法進行遊戲。', 'solution': '這類問題無法自行排解，請直接**送出客服單**向官方申訴或詢問詳情。'}, {'code': '62', 'category': 'connection', 'title': '找不到可連線的伺服器節點', 'meaning': '客戶端偵測不到可用的遊戲伺服器節點，通常與網路環境有關。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生，請送出客服單並附上你的網路環境資訊。'}, {'code': '63', 'category': 'client', 'title': '管理員已刪除', 'meaning': '客戶端啟動流程中發生內部管理錯誤。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '64', 'category': 'client', 'title': '工作階段取得失敗', 'meaning': '客戶端無法建立遊戲工作階段（Session）。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '65', 'category': 'client', 'title': '更新可用性初始化失敗', 'meaning': '客戶端檢查更新時發生錯誤。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '66', 'category': 'client', 'title': '內容索引初始化失敗', 'meaning': '遊戲內容索引建立失敗。', 'solution': '請重新啟動 **Riot 客戶端**。'}, {'code': '67', 'category': 'client', 'title': '聊天好友資料初始化失敗', 'meaning': '好友清單與聊天資料讀取失敗。', 'solution': '請重新啟動**特戰英豪**與 **Riot 客戶端**；若持續發生請送出客服單。'}, {'code': '68', 'category': 'client', 'title': '無法取得擁有內容 (CAP Entitlements)', 'meaning': '客戶端無法讀取你已擁有的遊戲內容（造型、探員等）。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生，請留意官網公告，或送出客服單。'}, {'code': '69', 'category': 'client', 'title': '無法取得錢包資訊 (CAP Wallets)', 'meaning': 'VP／點數等虛擬貨幣資料讀取失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生，請留意官網公告，或送出客服單。'}, {'code': '70', 'category': 'client', 'title': '無法取得商城資訊', 'meaning': '商城的商品資料讀取失敗。', 'solution': '請重新啟動 **Riot 客戶端**；若持續發生，請留意官網公告，或送出客服單。'}, {'code': '-81', 'category': 'vanguard', 'title': '服務啟動失敗', 'meaning': 'Vanguard 相關的系統服務無法啟動。', 'solution': '請重新啟動**電腦**與 **Riot 客戶端**；若持續發生，請**解除安裝 Vanguard 與特戰英豪**後重新安裝。仍無效請送出客服單。'}, {'code': '128', 'category': 'vanguard', 'title': '連線發生錯誤，請重新啟動客戶端連線', 'meaning': '客戶端與 Vanguard 服務之間的連線異常。', 'solution': '請重新啟動**電腦**與 **Riot 客戶端**；若持續發生，請解除安裝 Vanguard 與特戰英豪後重新安裝，仍無效請送出客服單。'}, {'code': '138', 'category': 'vanguard', 'title': '偵測到虛擬機環境', 'meaning': '系統偵測到你正在虛擬機（VM）中執行特戰英豪或 Vanguard，這是不被允許的。', 'solution': '請改在**實體 Windows 電腦**上安裝並執行遊戲與 Vanguard，虛擬機環境無法通過反作弊檢查。'}, {'code': '152', 'category': 'account', 'title': '硬體封鎖 (HWID Ban)', 'meaning': '你的硬體裝置已被列入封鎖名單，通常因偵測到作弊行為。', 'solution': '這是**硬體封鎖**，效期通常約 **4 個月**。若有疑問或想申訴，請送出客服單聯絡官方。'}]
-
-def find_error_code(code: str):
-    return next((item for item in ERROR_CODES if item["code"].lower() == code.lower()), None)
-
-def build_error_main_embed() -> discord.Embed:
-    lines = [f'{c["emoji"]} **{c["label"]}**\n> {c["description"]}' for c in ERROR_CATEGORIES.values()]
-    return discord.Embed(title="🎯 VALORANT 錯誤代碼小幫手", description="選擇類別，再選擇錯誤代碼。\n\n" + "\n\n".join(lines), color=0xFF4655)
-
-def build_error_detail_embed(entry: dict) -> discord.Embed:
-    cat = ERROR_CATEGORIES[entry["category"]]
-    return discord.Embed(title=f'🧩 錯誤代碼 {entry["code"]}：{entry["title"]}', color=cat["color"]).add_field(name="❓ 這代表什麼", value=entry["meaning"], inline=False).add_field(name="✅ 解決方式", value=entry["solution"], inline=False)
-
-class ErrorCategorySelect(discord.ui.Select):
-    def __init__(self):
-        super().__init__(placeholder="📂 請選擇錯誤類別", custom_id="error_category_select", options=[discord.SelectOption(label=c["label"], description=c["description"][:95], value=c["key"], emoji=c["emoji"]) for c in ERROR_CATEGORIES.values()])
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(embed=discord.Embed(title=ERROR_CATEGORIES[self.values[0]]["label"], description="請選擇錯誤代碼。", color=ERROR_CATEGORIES[self.values[0]]["color"]), view=ErrorCodeView(self.values[0]))
-
-class ErrorMainView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None); self.add_item(ErrorCategorySelect())
-
-class ErrorCodeSelect(discord.ui.Select):
-    def __init__(self, category: str):
-        self.category = category
-        items = [e for e in ERROR_CODES if e["category"] == category]
-        super().__init__(placeholder="🔢 請選擇錯誤代碼", options=[discord.SelectOption(label=f'錯誤代碼 {e["code"]}', description=e["title"][:95], value=e["code"]) for e in items])
-    async def callback(self, interaction: discord.Interaction) -> None:
-        entry = find_error_code(self.values[0])
-        await interaction.response.edit_message(embed=build_error_detail_embed(entry), view=ErrorDetailView(self.category))
-
-class ErrorCodeView(discord.ui.View):
-    def __init__(self, category: str):
-        super().__init__(timeout=180); self.add_item(ErrorCodeSelect(category))
-        back = discord.ui.Button(label="返回主選單", style=discord.ButtonStyle.secondary)
-        async def cb(interaction): await interaction.response.edit_message(embed=build_error_main_embed(), view=ErrorMainView())
-        back.callback = cb; self.add_item(back)
-
-class ErrorDetailView(discord.ui.View):
-    def __init__(self, category: str):
-        super().__init__(timeout=180)
-        back = discord.ui.Button(label="返回代碼列表", style=discord.ButtonStyle.secondary)
-        async def cb(interaction): await interaction.response.edit_message(embed=discord.Embed(title=ERROR_CATEGORIES[category]["label"], description="請選擇錯誤代碼。", color=ERROR_CATEGORIES[category]["color"]), view=ErrorCodeView(category))
-        back.callback = cb; self.add_item(back)
-        self.add_item(discord.ui.Button(label="官方客服", style=discord.ButtonStyle.link, url="https://support-valorant.riotgames.com/hc/zh-tw/requests/new"))
-
-
-# ============================================================
-# Bot 本體與常駐面板初始化
-# ============================================================
-
-class LineupBot(commands.Bot):
-    def __init__(self) -> None:
-        intents = discord.Intents.default()
-        intents.voice_states = True
-        # 本機器人不讀取聊天訊息，因此不需要 Message Content Intent。
-        super().__init__(
-            command_prefix=commands.when_mentioned,
-            intents=intents,
-            help_command=None,
-        )
-        self.panels_ready = False
-
-    async def setup_hook(self) -> None:
-        await database.initialize()
-
-        # 註冊 Persistent Views，讓舊面板在重啟後仍可回應。
-        self.add_view(PersistentUploadPanel())
-        self.add_view(PersistentQueryPanel())
-        self.add_view(TeamPanelView())
-        self.add_view(ErrorMainView())
-        self.tree.add_command(team_panel_command)
-        self.tree.add_command(team_rooms_command)
-        self.tree.add_command(error_menu_command)
-        self.tree.add_command(error_code_command)
-        if GUILD_ID > 0:
-            guild = discord.Object(id=GUILD_ID)
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
-
-    async def on_ready(self) -> None:
-        logger.info(
-            "已登入：%s（ID: %s）",
-            self.user,
-            self.user.id if self.user else "unknown",
-        )
-
-        if self.panels_ready:
-            return
-
-        try:
-            if UPLOAD_CHANNEL_ID > 0:
-                await ensure_panel(
-                    bot=self,
-                    channel_id=UPLOAD_CHANNEL_ID,
-                setting_key="upload_panel_message_id",
-                embed=build_upload_panel_embed(),
-                    view=PersistentUploadPanel(),
-                )
-            if WATCH_CHANNEL_ID > 0:
-                await ensure_panel(
-                    bot=self,
-                    channel_id=WATCH_CHANNEL_ID,
-                setting_key="query_panel_message_id",
-                embed=build_query_panel_embed(),
-                    view=PersistentQueryPanel(),
-                )
-            if TEAM_PANEL_CHANNEL_ID > 0:
-                await ensure_panel(bot=self, channel_id=TEAM_PANEL_CHANNEL_ID, setting_key="team_panel_message_id", embed=build_team_panel_embed(), view=TeamPanelView())
-            if ERROR_PANEL_CHANNEL_ID > 0:
-                await ensure_panel(bot=self, channel_id=ERROR_PANEL_CHANNEL_ID, setting_key="error_panel_message_id", embed=build_error_main_embed(), view=ErrorMainView())
-            self.panels_ready = True
-        except Exception:
-            logger.exception("建立或更新常駐面板失敗")
-
-    async def on_voice_state_update(self, member, before, after) -> None:
-        if before.channel and before.channel.id in AUTO_VOICE_CHANNELS and len(before.channel.members) == 0:
-            AUTO_VOICE_CHANNELS.discard(before.channel.id)
-            try:
-                await before.channel.delete(reason="組隊語音頻道已空，自動清理")
-            except discord.HTTPException:
-                pass
-
-
-def build_upload_panel_embed() -> discord.Embed:
-    embed = discord.Embed(
-        title="📤 VALORANT Lineup 上傳中心",
-        description=(
-            "點擊下方按鈕後，依序選擇地圖與特務，"
-            "再填寫影片連結及標題。\n\n"
-            "**不需要輸入任何指令。**"
-        ),
-        color=EMBED_COLOR,
-    )
-    embed.set_footer(text="支援 YouTube、Instagram、Streamable 等網址")
-    return embed
-
-
-def build_query_panel_embed() -> discord.Embed:
-    embed = discord.Embed(
-        title="🎯 VALORANT Lineup 資料庫",
-        description=(
-            "從下方選單選擇地圖或特務定位，"
-            "機器人會開啟你的私人查詢面板。\n"
-            "選好特務後會自動顯示符合的影片。\n\n"
-            "**全程不需要輸入任何指令。**"
-        ),
-        color=EMBED_COLOR,
-    )
-    embed.set_footer(
-        text="為避免多人互相干擾，查詢結果只會顯示給操作者。"
-    )
-    return embed
-
-
-async def ensure_panel(
-    *,
-    bot: commands.Bot,
-    channel_id: int,
-    setting_key: str,
-    embed: discord.Embed,
-    view: discord.ui.View,
-) -> None:
-    if channel_id <= 0:
-        raise RuntimeError(
-            f"{setting_key} 對應的頻道 ID 尚未設定。"
-        )
-
-    channel = bot.get_channel(channel_id)
-    if channel is None:
-        channel = await bot.fetch_channel(channel_id)
-
-    if not isinstance(channel, discord.TextChannel):
-        raise TypeError(
-            f"頻道 {channel_id} 不是一般文字頻道。"
-        )
-
-    saved_message_id = await database.get_setting(setting_key)
-    message: discord.Message | None = None
-
-    if saved_message_id:
-        try:
-            message = await channel.fetch_message(int(saved_message_id))
-        except (discord.NotFound, discord.Forbidden, ValueError):
-            message = None
-
-    if message:
-        await message.edit(embed=embed, view=view)
-        logger.info("已更新常駐面板：%s", setting_key)
-        return
-
-    message = await channel.send(embed=embed, view=view)
-    await database.set_setting(setting_key, str(message.id))
-    logger.info(
-        "已建立常駐面板：%s，訊息 ID=%s",
-        setting_key,
-        message.id,
-    )
-
-
-
-async def team_panel_callback(interaction: discord.Interaction) -> None:
-    await interaction.response.send_message(embed=build_team_panel_embed(), view=TeamPanelView())
-team_panel_command = app_commands.Command(name="組隊面板", description="發布 VALORANT 組隊面板", callback=team_panel_callback)
-
-async def team_rooms_callback(interaction: discord.Interaction) -> None:
-    rooms = [r for r in TEAM_ROOMS.values() if r.guild_id == interaction.guild_id and not r.closed]
-    if not rooms:
-        await interaction.response.send_message("目前沒有開放中的房間。", ephemeral=True); return
-    embed = discord.Embed(title="📋 開放中的房間", color=discord.Color.gold())
-    for room in rooms: embed.add_field(name=f"房間 #{room.code}", value=f"房主：<@{room.host_id}>\n人數：{len(room.members)}/{room.team_size}")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-team_rooms_command = app_commands.Command(name="房間列表", description="查看目前開放中的組隊房間", callback=team_rooms_callback)
-
-async def error_menu_callback(interaction: discord.Interaction) -> None:
-    await interaction.response.send_message(embed=build_error_main_embed(), view=ErrorMainView(), ephemeral=True)
-error_menu_command = app_commands.Command(name="valorant錯誤", description="開啟 VALORANT 錯誤代碼查詢選單", callback=error_menu_callback)
-
-async def error_code_callback(interaction: discord.Interaction, code: str) -> None:
-    entry = find_error_code(code.strip())
-    if not entry:
-        await interaction.response.send_message(f"找不到錯誤代碼 `{code}`。", ephemeral=True); return
-    await interaction.response.send_message(embed=build_error_detail_embed(entry), ephemeral=True)
-error_code_command = app_commands.Command(name="錯誤代碼", description="直接查詢 VALORANT 錯誤代碼", callback=error_code_callback)
-
-
-def validate_environment() -> None:
-    missing: list[str] = []
-
-    if not BOT_TOKEN:
-        missing.append("DISCORD_BOT_TOKEN")
-
-    if missing:
-        joined = ", ".join(missing)
-        raise RuntimeError(f"缺少必要環境變數：{joined}")
-
-
-def main() -> None:
-    validate_environment()
-    bot = LineupBot()
-    bot.run(BOT_TOKEN, log_handler=None)
-
-
 if __name__ == "__main__":
-    main()
+    if not TOKEN:
+        raise RuntimeError("找不到 DISCORD_BOT_TOKEN，請先設定 .env")
+    bot.run(TOKEN, log_handler=None)
