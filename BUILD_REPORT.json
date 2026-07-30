@@ -1,12 +1,31 @@
 {
-  "version": "100.0.0-world-ultimate",
-  "python_compile_ok": true,
-  "compile_errors": [],
-  "slash_command_count": 30,
-  "preserved_base": "V5 Infinity",
-  "new_commands": [
-    "system_check",
-    "optimize_db"
+  "version": "100.1.0-all-in-one",
+  "compile_ok": true,
+  "errors": [],
+  "features": [
+    "V100 Lineup platform",
+    "team recruitment",
+    "temporary voice channels",
+    "error code lookup",
+    "upload role restriction",
+    "four automatic panels"
   ],
-  "new_api_endpoint": "/api/v1/stats"
+  "preserved_variables": [
+    "ERROR_PANEL_CHANNEL_ID",
+    "TEAM_PANEL_CHANNEL_ID",
+    "UPLOAD_CHANNEL_ID",
+    "UPLOAD_ROLE_ID",
+    "WATCH_CHANNEL_ID",
+    "DATABASE_PATH",
+    "DISCORD_BOT_TOKEN",
+    "GUILD_ID"
+  ],
+  "integration_checks": {
+    "team_panel": true,
+    "error_panel": true,
+    "upload_role": true,
+    "voice_cleanup": true,
+    "feature_registration": true
+  },
+  "status": "READY_FOR_RAILWAY"
 }

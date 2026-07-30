@@ -1,4 +1,4 @@
-# VALORANT Lineup Bot V100 World Ultimate
+# VALORANT Bot V100 All-in-One
 
 V5 是可直接部署的 Discord Lineup 平台版，沿用原本 Railway Token、管理員角色 ID、面板頻道 ID、資料庫路徑和語系設定。
 
@@ -58,3 +58,23 @@ Discord CDN 附件網址是否永久有效取決於 Discord 的附件政策。�
 - `/api/v1/stats` exposes read-only health statistics.
 - Backups now use SQLite's online backup mechanism instead of copying a live database file.
 - Existing Railway Token and ID variables remain unchanged.
+
+
+## All-in-One community features
+
+The same Discord bot now provides Lineup, team recruitment, temporary voice rooms and VALORANT error-code lookup.
+
+Original Railway variables are retained:
+
+```env
+DATABASE_PATH=/data/lineups.db
+DISCORD_BOT_TOKEN=
+ERROR_PANEL_CHANNEL_ID=
+GUILD_ID=
+TEAM_PANEL_CHANNEL_ID=
+UPLOAD_CHANNEL_ID=
+UPLOAD_ROLE_ID=
+WATCH_CHANNEL_ID=
+```
+
+Additional V100 variables are optional. `PANEL_CHANNEL_ID` may be left at `0` when `WATCH_CHANNEL_ID` is used as the dedicated search channel.

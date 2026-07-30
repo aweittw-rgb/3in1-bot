@@ -23,6 +23,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from community_features import register_features, publish_feature_panels, handle_voice_cleanup, can_upload, UPLOAD_ROLE_ID
 
 load_dotenv()
 
@@ -36,7 +37,7 @@ AUTO_BACKUP_HOURS = max(1, int(os.getenv("AUTO_BACKUP_HOURS", "24") or 24))
 GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "8080")) or 8080)
 PUBLIC_API_KEY = os.getenv("PUBLIC_API_KEY", "").strip()
-BOT_VERSION = "100.0.0-world-ultimate"
+BOT_VERSION = "100.1.0-all-in-one"
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper().strip()
 MAX_API_RESULTS = max(1, min(200, int(os.getenv("MAX_API_RESULTS", "50") or 50)))
 
@@ -1332,6 +1333,7 @@ class MainPanel(discord.ui.View):
 class LineupBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
+        intents.voice_states = True
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self.db = Database(DATABASE_PATH)
         self.session: Optional[aiohttp.ClientSession] = None
@@ -1374,6 +1376,7 @@ class LineupBot(commands.Bot):
             headers={"User-Agent": "VALORANT-Lineup-Discord-Bot/1.0"}
         )
         self.add_view(MainPanel(self))
+        register_features(self)
         if GUILD_ID:
             guild = discord.Object(id=GUILD_ID)
             self.tree.copy_global_to(guild=guild)
@@ -1439,6 +1442,12 @@ class LineupBot(commands.Bot):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "?")
+        if not getattr(self, "community_panels_ready", False):
+            try:
+                await publish_feature_panels(self)
+                self.community_panels_ready = True
+            except Exception:
+                log.exception("建立組隊／錯誤／投稿／查詢面板失敗")
         if PANEL_CHANNEL_ID and not self.panel_registered:
             channel = self.get_channel(PANEL_CHANNEL_ID)
             if isinstance(channel, discord.TextChannel):
@@ -1449,6 +1458,15 @@ class LineupBot(commands.Bot):
                             return
                 await channel.send(embed=panel_embed(), view=MainPanel(self))
                 self.panel_registered = True
+
+
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        await handle_voice_cleanup(before)
 
 
 bot = LineupBot()
@@ -1844,6 +1862,9 @@ async def resolve_report(interaction: discord.Interaction, report_id: int, actio
 @app_commands.describe(map_name="地圖",agent_name="角色",side="attack/defense/both",ability="技能",title="標題",start_position="起點",target_position="落點",media="圖片或影片附件",steps="操作步驟")
 @app_commands.guild_only()
 async def submit_media(interaction: discord.Interaction, map_name: str, agent_name: str, side: str, ability: str, title: str, start_position: str, target_position: str, media: discord.Attachment, steps: str='') -> None:
+    if isinstance(interaction.user, discord.Member) and not can_upload(interaction.user):
+        await interaction.response.send_message(f"❌ 你需要 <@&{UPLOAD_ROLE_ID}> 身分組才能投稿。", ephemeral=True)
+        return
     side=side.lower().strip()
     if side not in SIDE_LABELS: await interaction.response.send_message('side 只能是 attack、defense 或 both。',ephemeral=True); return
     is_image=(media.content_type or '').startswith('image/')
